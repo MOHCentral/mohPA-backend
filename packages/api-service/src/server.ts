@@ -2,6 +2,7 @@
  * mohPA Fastify Server Setup
  */
 
+import * as crypto from 'node:crypto';
 import Fastify, { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import cors from '@fastify/cors';
 import jwt from '@fastify/jwt';
@@ -44,6 +45,7 @@ declare module 'fastify' {
     inspectorHub: InspectorHub;
     turnstileSecret: string;
     turnstileRequired: boolean;
+    isInternalRequest: (request: FastifyRequest) => boolean;
     authenticate: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
     authenticateAdmin: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
     authenticateInternal: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
@@ -59,14 +61,22 @@ export interface ServerOptions {
   logger?: boolean;
 }
 
+function safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
 export async function buildServer(options: ServerOptions = {}): Promise<FastifyInstance> {
   const server = Fastify({
     logger: options.logger ?? false,
     trustProxy: true
   });
 
-  const dbClient = options.db || (await getDbClient());
+  const isProd = process.env.NODE_ENV === 'production';
   const isTest = process.env.NODE_ENV === 'test';
+  const dbClient = options.db || (await getDbClient());
 
   const jwtSecret = options.jwtSecret || process.env.JWT_SECRET || (isTest ? 'test-jwt-secret' : undefined);
   if (!jwtSecret) {
@@ -109,9 +119,28 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
   server.decorate('turnstileSecret', turnstileSecret);
   server.decorate('turnstileRequired', turnstileRequired);
 
+  const extraCorsOrigins = (process.env.CORS_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
   // Register Core Plugins
   await server.register(cors, {
-    origin: true,
+    origin: (origin, cb) => {
+      if (!origin) {
+        cb(null, true);
+        return;
+      }
+      if (/^https:\/\/([a-z0-9-]+\.)?mohpa\.net$/i.test(origin) || extraCorsOrigins.includes(origin)) {
+        cb(null, true);
+        return;
+      }
+      if (!isProd && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin)) {
+        cb(null, true);
+        return;
+      }
+      cb(null, false);
+    },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS']
   });
@@ -127,7 +156,15 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
 
   await server.register(websocket);
 
+  const isInternalRequest = (request: FastifyRequest): boolean => {
+    const rawKey = request.headers['x-internal-key'] || request.headers['x-internal-api-key'];
+    const key = typeof rawKey === 'string' ? rawKey : '';
+    return Boolean(key) && safeEqual(key, internalApiKey);
+  };
+
   // Authentication Decorators
+  server.decorate('isInternalRequest', isInternalRequest);
+
   server.decorate('authenticate', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
       await request.jwtVerify();
@@ -149,8 +186,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
   });
 
   server.decorate('authenticateInternal', async (request: FastifyRequest, reply: FastifyReply) => {
-    const key = (request.headers['x-internal-key'] || request.headers['x-internal-api-key']) as string;
-    if (!key || key !== internalApiKey) {
+    if (!isInternalRequest(request)) {
       return reply.code(403).send({ error: 'Forbidden: Invalid internal API key' });
     }
   });
@@ -192,8 +228,35 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
   await server.register(internalRoutes, { prefix: '/internal' });
   await server.register(newsRoutes);
 
-  // Register WebSocket Inspector Route
-  server.get('/ws/inspector', { websocket: true }, (socket, req) => {
+  // Register WebSocket Inspector Route (admin JWT or internal key required)
+  server.get('/ws/inspector', { websocket: true }, async (socket, req) => {
+    if (!isInternalRequest(req)) {
+      const authHeader = req.headers.authorization;
+      const queryToken = (req.query as Record<string, unknown> | undefined)?.token;
+      const bearerToken =
+        typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+          ? authHeader.slice(7).trim()
+          : typeof queryToken === 'string'
+            ? queryToken.trim()
+            : '';
+
+      if (!bearerToken) {
+        socket.close(1008, 'Unauthorized');
+        return;
+      }
+
+      try {
+        const payload = server.jwt.verify(bearerToken) as { isAdmin?: boolean };
+        if (!payload?.isAdmin) {
+          socket.close(1008, 'Forbidden');
+          return;
+        }
+      } catch {
+        socket.close(1008, 'Unauthorized');
+        return;
+      }
+    }
+
     inspectorHub.handleConnection(socket);
   });
 

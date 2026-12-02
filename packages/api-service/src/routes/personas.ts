@@ -5,6 +5,12 @@
 import { FastifyPluginAsync } from 'fastify';
 import { getGameConfig } from '@mohpa/shared';
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isValidUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_RE.test(value);
+}
+
 export const personaRoutes: FastifyPluginAsync = async (fastify) => {
   // List personas owned by the authenticated user
   fastify.get('/', { preHandler: [fastify.authenticate] }, async (request, reply) => {
@@ -83,6 +89,9 @@ export const personaRoutes: FastifyPluginAsync = async (fastify) => {
     const userId = (request.user as any).id;
     const isAdmin = Boolean((request.user as any).isAdmin);
     const { id } = request.params as any;
+    if (!isValidUuid(id)) {
+      return reply.code(400).send({ error: 'Invalid persona ID' });
+    }
 
     const persona = await fastify.personaRepo.findById(id);
     if (!persona) {
@@ -100,6 +109,9 @@ export const personaRoutes: FastifyPluginAsync = async (fastify) => {
   // Get persona in-depth stats
   fastify.get('/:id/stats', async (request, reply) => {
     const { id } = request.params as any;
+    if (!isValidUuid(id)) {
+      return reply.code(400).send({ error: 'Invalid persona ID' });
+    }
     const persona = await fastify.personaRepo.findById(id);
     if (!persona) {
       return reply.code(404).send({ error: 'Persona not found' });

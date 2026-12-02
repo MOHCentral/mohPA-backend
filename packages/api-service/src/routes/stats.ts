@@ -5,6 +5,12 @@
 import { FastifyPluginAsync } from 'fastify';
 import { getGameConfig, listGameConfigs, GameConfig } from '@mohpa/shared';
 
+function clampInt(value: unknown, defaultVal: number, min: number, max: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return defaultVal;
+  return Math.min(Math.max(Math.trunc(num), min), max);
+}
+
 export const statsRoutes: FastifyPluginAsync = async (fastify) => {
   // Leaderboard for a game
   fastify.get('/leaderboard/:game_slug', async (request, reply) => {
@@ -17,8 +23,8 @@ export const statsRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     const sort = (query.sort || 'score') as 'score' | 'kills' | 'wins' | 'playtime';
-    const limit = query.limit ? parseInt(query.limit, 10) : 100;
-    const offset = query.offset ? parseInt(query.offset, 10) : 0;
+    const limit = clampInt(query.limit, 100, 1, 100);
+    const offset = clampInt(query.offset, 0, 0, 100000);
 
     const leaderboard = await fastify.statsRepo.getLeaderboard(config.slug, sort, limit, offset);
 
@@ -120,7 +126,7 @@ export const statsRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.get('/matches/:game_slug', async (request, reply) => {
     const { game_slug } = request.params as any;
     const query = request.query as any || {};
-    const limit = query.limit ? parseInt(query.limit, 10) : 20;
+    const limit = clampInt(query.limit, 20, 1, 100);
 
     const config = getGameConfig(game_slug);
     if (!config) {

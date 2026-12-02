@@ -98,7 +98,7 @@ describe('API Service Game Server Query Integration', () => {
         name: 'Test Node 2',
         gameSlug: 'mohpa',
         ipAddress: '127.0.0.1',
-        port: 13200,
+        port: 13201,
         queryPort: mockUdpPort,
       },
     });

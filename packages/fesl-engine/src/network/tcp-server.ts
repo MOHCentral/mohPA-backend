@@ -79,8 +79,34 @@ export class TcpServer extends EventEmitter {
           server = net.createServer((rawSocket: net.Socket) => {
             console.log(`[TcpServer] Incoming TCP connection from ${rawSocket.remoteAddress}:${rawSocket.remotePort} on port ${pConfig.port} (${pConfig.name})`);
 
-            rawSocket.once('data', (firstChunk: Buffer) => {
-              if (firstChunk.length === 0) return;
+            const cleanupPreHandshake = () => {
+              rawSocket.removeListener('data', onFirstData);
+              rawSocket.removeListener('error', onPreHandshakeError);
+              rawSocket.removeListener('timeout', onPreHandshakeTimeout);
+              rawSocket.removeListener('close', cleanupPreHandshake);
+              rawSocket.setTimeout(0);
+            };
+
+            const onPreHandshakeError = (err: Error) => {
+              const code = (err as any).code;
+              if (!['ECONNRESET', 'EPIPE', 'ETIMEDOUT'].includes(code)) {
+                console.warn(`[TcpServer] Pre-handshake socket error on port ${pConfig.port} from ${rawSocket.remoteAddress}:${rawSocket.remotePort}: ${err.message}`);
+              }
+              cleanupPreHandshake();
+              rawSocket.destroy();
+            };
+
+            const onPreHandshakeTimeout = () => {
+              cleanupPreHandshake();
+              rawSocket.destroy();
+            };
+
+            const onFirstData = (firstChunk: Buffer) => {
+              cleanupPreHandshake();
+              if (firstChunk.length === 0) {
+                rawSocket.destroy();
+                return;
+              }
 
               // SSL 2.0: 2-byte header with MSB set, msgType 1 (CLIENT_HELLO)
               const isSsl2 = (firstChunk[0] & 0x80) !== 0 && firstChunk.length >= 3 && firstChunk[2] === 0x01;
@@ -93,22 +119,40 @@ export class TcpServer extends EventEmitter {
                   rawSocket,
                   certDer,
                   privateKeyPem: certs.key,
-                  initialChunk: firstChunk,
                 });
+
+                const onHandshakeTimeout = () => {
+                  ssl2Socket.destroy();
+                };
 
                 ssl2Socket.on('error', (err: Error) => {
                   console.error(`[TcpServer] SSL 2.0 Error on port ${pConfig.port} from ${rawSocket.remoteAddress}:${rawSocket.remotePort}: ${err.message}`);
+                  ssl2Socket.destroy();
                 });
 
+                ssl2Socket.setTimeout(15000, onHandshakeTimeout);
+                ssl2Socket.once('close', () => {
+                  rawSocket.removeListener('timeout', onHandshakeTimeout);
+                });
                 ssl2Socket.once('secureConnect', () => {
+                  ssl2Socket.setTimeout(0);
+                  rawSocket.removeListener('timeout', onHandshakeTimeout);
                   this.handleNewConnection(ssl2Socket as any, pConfig.port, true);
                 });
+
+                rawSocket.emit('data', firstChunk);
               } else {
                 console.log(`[TcpServer] Non-SSL2 data detected on port ${pConfig.port} from ${rawSocket.remoteAddress}:${rawSocket.remotePort}, treating as plain TCP`);
                 rawSocket.unshift(firstChunk);
                 this.handleNewConnection(rawSocket, pConfig.port, false);
               }
-            });
+            };
+
+            rawSocket.setTimeout(15000);
+            rawSocket.on('error', onPreHandshakeError);
+            rawSocket.once('timeout', onPreHandshakeTimeout);
+            rawSocket.once('close', cleanupPreHandshake);
+            rawSocket.once('data', onFirstData);
           });
         } else {
           // Standard modern TLS listener (Battlefield 2, 2142, and other FESL clients)

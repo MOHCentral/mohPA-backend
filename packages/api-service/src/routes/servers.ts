@@ -2,8 +2,74 @@
  * mohPA Game Servers REST Routes (/api/v1/servers)
  */
 
+import * as dns from 'node:dns';
+import * as net from 'node:net';
 import { FastifyPluginAsync } from 'fastify';
 import { getGameConfig, queryGameServer, resolveIpLocation, ServerHistoryRange } from '@mohpa/shared';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function isValidUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_RE.test(value);
+}
+
+function clampInt(value: unknown, defaultVal: number, min: number, max: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return defaultVal;
+  return Math.min(Math.max(Math.trunc(num), min), max);
+}
+
+function isDisallowedIp(ip: string): boolean {
+  const normalized = ip.trim().toLowerCase();
+  if (normalized.startsWith('::ffff:')) {
+    const mapped = normalized.slice(7);
+    return net.isIPv4(mapped) ? isDisallowedIp(mapped) : true;
+  }
+  if (net.isIPv4(normalized)) {
+    const parts = normalized.split('.').map((p) => Number(p));
+    if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (net.isIPv6(normalized)) {
+    if (
+      normalized === '::' ||
+      normalized === '::1' ||
+      normalized.startsWith('0:0:0:0:0:0:0:0') ||
+      normalized.startsWith('0:0:0:0:0:0:0:1') ||
+      normalized.includes('::ffff:')
+    ) {
+      return true;
+    }
+    const firstGroup = parseInt(normalized.split(':')[0] || '0', 16);
+    if ((firstGroup & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((firstGroup & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if ((firstGroup & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    return false;
+  }
+  return true;
+}
+
+async function validatePublicHost(host: string): Promise<boolean> {
+  const trimmed = host.trim();
+  if (!trimmed || trimmed.length > 253) return false;
+  if (net.isIP(trimmed)) {
+    return !isDisallowedIp(trimmed);
+  }
+  try {
+    const addrs = await dns.promises.lookup(trimmed, { all: true });
+    if (!addrs || addrs.length === 0) return false;
+    return addrs.every((entry) => !isDisallowedIp(entry.address));
+  } catch {
+    return false;
+  }
+}
 
 function toPublicServer<T extends { secretKey?: string }>(server: T): Omit<T, 'secretKey'> {
   const { secretKey: _secretKey, ...rest } = server;
@@ -21,8 +87,8 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
       isRanked: query.is_ranked !== undefined ? query.is_ranked === 'true' || query.is_ranked === true : undefined,
       mapName: query.map_name || query.mapName,
       search: query.search || query.q,
-      limit: query.limit ? parseInt(query.limit, 10) : 50,
-      offset: query.offset ? parseInt(query.offset, 10) : 0
+      limit: clampInt(query.limit, 50, 1, 100),
+      offset: clampInt(query.offset, 0, 0, 100000)
     };
 
     const rawServers = await fastify.serverRepo.listServers(filter);
@@ -52,6 +118,9 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
   // Get server details with live scoreboard & metadata (supports ?refresh=true)
   fastify.get('/:id', async (request, reply) => {
     const { id } = request.params as any;
+    if (!isValidUuid(id)) {
+      return reply.code(400).send({ error: 'Invalid server ID' });
+    }
     const query = (request.query as any) || {};
     let server = await fastify.serverRepo.findById(id);
     if (!server) {
@@ -125,6 +194,9 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
   // Get advanced server history stats & charts (24h, 7d, 30d)
   fastify.get('/:id/history', async (request, reply) => {
     const { id } = request.params as any;
+    if (!isValidUuid(id)) {
+      return reply.code(400).send({ error: 'Invalid server ID' });
+    }
     const query = (request.query as any) || {};
     const rangeParam = query.range || query.timeframe || '24h';
     const validRanges: ServerHistoryRange[] = ['24h', '7d', '30d'];
@@ -136,7 +208,18 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     if (query.seed === 'true') {
-      await fastify.serverHistoryRepo.seedSampleHistory(id, range === '30d' ? 30 : range === '7d' ? 7 : 2);
+      let canSeed = process.env.NODE_ENV !== 'production' || fastify.isInternalRequest(request);
+      if (!canSeed) {
+        try {
+          await request.jwtVerify();
+          canSeed = Boolean((request.user as any)?.isAdmin);
+        } catch {
+          canSeed = false;
+        }
+      }
+      if (canSeed) {
+        await fastify.serverHistoryRepo.seedSampleHistory(id, range === '30d' ? 30 : range === '7d' ? 7 : 2);
+      }
     }
 
     const history = await fastify.serverHistoryRepo.getServerHistory(id, range);
@@ -144,12 +227,18 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(404).send({ error: 'Server not found' });
     }
 
-    return reply.send(history);
+    return reply.send({
+      ...history,
+      server: toPublicServer(history.server),
+    });
   });
 
   // On-demand UDP query probe for a specific server
-  fastify.post('/:id/query', async (request, reply) => {
+  fastify.post('/:id/query', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (request, reply) => {
     const { id } = request.params as any;
+    if (!isValidUuid(id)) {
+      return reply.code(400).send({ error: 'Invalid server ID' });
+    }
     const { queryTimeoutMs } = (request.body as any) || {};
 
     const server = await fastify.serverRepo.findById(id);
@@ -162,7 +251,7 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
       port: server.port,
       queryPort: server.queryPort || undefined,
       gameSlug: server.gameSlug,
-      timeoutMs: queryTimeoutMs ? Number(queryTimeoutMs) : 2000,
+      timeoutMs: clampInt(queryTimeoutMs, 2000, 100, 3000),
     });
 
     if (queryResult.online) {
@@ -243,7 +332,8 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
   });
 
   // Register dedicated server (actively queries the server via UDP)
-  fastify.post('/register', async (request, reply) => {
+  fastify.post('/register', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (request, reply) => {
+    const isInternal = fastify.isInternalRequest(request);
     const {
       name,
       gameSlug,
@@ -279,6 +369,31 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
     const targetPort = Number(port);
     const targetQueryPort = queryPort ? Number(queryPort) : 0;
 
+    if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+      return reply.code(400).send({ error: 'port must be an integer between 1 and 65535' });
+    }
+    if (!Number.isInteger(targetQueryPort) || targetQueryPort < 0 || targetQueryPort > 65535) {
+      return reply.code(400).send({ error: 'queryPort must be an integer between 0 and 65535' });
+    }
+
+    const isProd = process.env.NODE_ENV === 'production';
+    const effectiveSkipQuery = isInternal || !isProd ? Boolean(skipQuery) : false;
+
+    if (!isInternal && isProd) {
+      const allowedHost = await validatePublicHost(targetIp);
+      if (!allowedHost) {
+        return reply.code(400).send({ error: 'Invalid or disallowed server IP address' });
+      }
+    }
+
+    const existing = await fastify.serverRepo.findByIpAndPort(targetIp, targetPort);
+    if (existing && !isInternal) {
+      return reply.code(409).send({
+        error: 'Server is already registered',
+        server: toPublicServer(existing),
+      });
+    }
+
     let queried = false;
     let serverName = String(name).trim();
     let mapName = '';
@@ -288,13 +403,13 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
     let isOnline = false;
     let serverDetails: Record<string, any> = { ...(bodyDetails || {}) };
 
-    if (!skipQuery) {
+    if (!effectiveSkipQuery) {
       const queryResult = await queryGameServer({
         host: targetIp,
         port: targetPort,
         queryPort: targetQueryPort || undefined,
         gameSlug: config.slug,
-        timeoutMs: queryTimeoutMs ? Number(queryTimeoutMs) : 1500,
+        timeoutMs: clampInt(queryTimeoutMs, 1500, 100, 3000),
       });
 
       if (queryResult.online) {

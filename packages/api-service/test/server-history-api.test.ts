@@ -61,6 +61,7 @@ describe('Server History API (/api/v1/servers/:id/history)', () => {
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.payload);
     expect(body.server.id).toBe(testServerId);
+    expect(body.server.secretKey).toBeUndefined();
     expect(body.range).toBe('24h');
     expect(body.chart).toBeInstanceOf(Array);
     expect(body.chart.length).toBeGreaterThan(0);

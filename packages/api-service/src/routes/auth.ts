@@ -31,7 +31,7 @@ async function requireTurnstile(
 
 export const authRoutes: FastifyPluginAsync = async (fastify) => {
   // Register Account
-  fastify.post('/register', async (request, reply) => {
+  fastify.post('/register', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (request, reply) => {
     const { username, email, password, countryCode, dob, turnstileToken } = request.body as any || {};
 
     if (!(await requireTurnstile(fastify, request, reply, turnstileToken))) {
@@ -79,7 +79,7 @@ export const authRoutes: FastifyPluginAsync = async (fastify) => {
       username: user.username,
       email: user.email,
       isAdmin: user.isAdmin
-    });
+    }, { expiresIn: '7d' });
 
     return reply.code(201).send({
       token,
@@ -96,7 +96,7 @@ export const authRoutes: FastifyPluginAsync = async (fastify) => {
   });
 
   // Login
-  fastify.post('/login', async (request, reply) => {
+  fastify.post('/login', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (request, reply) => {
     const { identifier, username, email, password, turnstileToken } = request.body as any || {};
     const loginId = (identifier || username || email || '').trim();
 
@@ -127,7 +127,7 @@ export const authRoutes: FastifyPluginAsync = async (fastify) => {
       username: user.username,
       email: user.email,
       isAdmin: user.isAdmin
-    });
+    }, { expiresIn: '7d' });
 
     return reply.send({
       token,
@@ -144,7 +144,7 @@ export const authRoutes: FastifyPluginAsync = async (fastify) => {
   });
 
   // Password reset request (CAPTCHA-gated; does not disclose whether the email exists)
-  fastify.post('/forgot-password', async (request, reply) => {
+  fastify.post('/forgot-password', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (request, reply) => {
     const { email, turnstileToken } = request.body as any || {};
 
     if (!(await requireTurnstile(fastify, request, reply, turnstileToken))) {

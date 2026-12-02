@@ -81,11 +81,19 @@ export class GsAvailableServer {
     return new Promise((resolve, reject) => {
       const socket = dgram.createSocket('udp4');
       this.socket = socket;
-      socket.on('error', reject);
+      let bound = false;
+      socket.on('error', (err) => {
+        if (!bound) {
+          reject(err);
+        } else {
+          console.error('[GsAvailable] UDP socket error:', err.message);
+        }
+      });
       socket.on('message', (msg, rinfo) => {
         const reply = handleGsUdpMessage(msg, rinfo, this.registry);
+        const typeHex = msg.length > 0 ? `0x${msg[0].toString(16)}` : 'empty';
         console.log(
-          `[GsAvailable] ${rinfo.address}:${rinfo.port} type=0x${msg[0].toString(16)} ${msg.length}b hex=${msg.subarray(0, 24).toString('hex')}${reply ? ` reply=${reply.length}b` : ''}`
+          `[GsAvailable] ${rinfo.address}:${rinfo.port} type=${typeHex} ${msg.length}b hex=${msg.subarray(0, 24).toString('hex')}${reply ? ` reply=${reply.length}b` : ''}`
         );
         if (!reply) return;
         socket.send(reply, rinfo.port, rinfo.address, (err) => {
@@ -95,6 +103,7 @@ export class GsAvailableServer {
         });
       });
       socket.bind(port, host, () => {
+        bound = true;
         console.log(`[GsAvailable] GameSpy availability UDP listening on ${host}:${port}`);
         resolve();
       });
