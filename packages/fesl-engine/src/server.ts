@@ -8,7 +8,7 @@ import { LobbyManager } from './theater/lobby-manager.js';
 import { InspectorHub } from './inspector/inspector-hub.js';
 import { config, FeslEngineConfig } from './config/config.js';
 import { FeslConnection } from './network/connection.js';
-import { FeslPacket, queryGameServer, resolveIpLocation } from '@mohpa/shared';
+import { FeslPacket, queryGameServer, resolveServerGeoAsync } from '@mohpa/shared';
 import { GpcmServer } from './gamespy/gpcm-server.js';
 import { GsPspServer } from './gamespy/gpsp-server.js';
 import { GsAvailableServer } from './gamespy/available-server.js';
@@ -216,7 +216,7 @@ export class FeslEngineServer {
       gamename: 'mohpa',
       gamePort,
     });
-    const geo = resolveIpLocation(advertiseHost);
+    const geo = await resolveServerGeoAsync({ ipAddress: advertiseHost });
     const tickRate = Number(
       query.rules?.sv_fps ||
       query.rules?.tickrate ||

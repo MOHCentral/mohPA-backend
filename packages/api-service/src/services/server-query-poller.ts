@@ -5,7 +5,7 @@
  */
 
 import { GameServerRepository, ServerHistoryRepository } from '@mohpa/db';
-import { queryGameServer, resolveIpLocation } from '@mohpa/shared';
+import { queryGameServer, resolveServerGeoAsync } from '@mohpa/shared';
 
 export class ServerQueryPoller {
   private timer: NodeJS.Timeout | null = null;
@@ -73,7 +73,13 @@ export class ServerQueryPoller {
           });
 
           if (res.online) {
-            const geo = resolveIpLocation(server.region || server.details?.region || server.countryCode || server.ipAddress);
+            const geo = await resolveServerGeoAsync({
+              ipAddress: server.ipAddress,
+              region: server.region || server.details?.region,
+              countryCode: server.countryCode || server.details?.countryCode,
+              country: server.country || server.details?.country,
+              city: server.city || server.details?.city,
+            });
             const tickRate = Number(
               res.rules?.sv_fps ||
               res.rules?.tickrate ||
@@ -95,10 +101,10 @@ export class ServerQueryPoller {
                 rules: res.rules,
                 ping: res.ping,
                 tickRate,
-                region: server.region || server.details?.region || geo.region,
-                countryCode: server.countryCode || server.details?.countryCode || geo.countryCode,
-                country: server.country || server.details?.country || geo.country,
-                city: server.city || server.details?.city || geo.city,
+                region: geo.region,
+                countryCode: geo.countryCode,
+                country: geo.country,
+                ...(geo.city ? { city: geo.city } : {}),
                 queryProtocol: res.protocol,
                 queryPort: res.queryPort,
                 lastQueried: new Date().toISOString(),

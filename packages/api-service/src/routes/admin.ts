@@ -3,6 +3,7 @@
  */
 
 import { FastifyPluginAsync } from 'fastify';
+import { resolveServerGeoAsync } from '@mohpa/shared';
 import crypto from 'crypto';
 
 export const adminRoutes: FastifyPluginAsync = async (fastify) => {
@@ -124,15 +125,20 @@ export const adminRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     const secretKey = `CS-SRV-${crypto.randomBytes(16).toString('hex').toUpperCase()}`;
+    const geo = await resolveServerGeoAsync({ ipAddress: String(ipAddress).trim() });
 
     const server = await fastify.serverRepo.register({
       name: serverName,
       gameSlug,
-      ipAddress,
+      ipAddress: String(ipAddress).trim(),
       port: Number(port),
       secretKey,
       isRanked: isRanked !== undefined ? Boolean(isRanked) : true,
-      maxPlayers: maxPlayers ? Number(maxPlayers) : 64
+      maxPlayers: maxPlayers ? Number(maxPlayers) : 64,
+      region: geo.region,
+      country: geo.country,
+      countryCode: geo.countryCode,
+      city: geo.city,
     });
 
     await fastify.statsRepo.logAudit({

@@ -1,7 +1,8 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { FastifyInstance } from 'fastify';
 import * as dgram from 'node:dgram';
 import { MemoryDbClient } from '@mohpa/db';
+import { resetGeoCache } from '@mohpa/shared';
 import { buildServer } from '../src/server.js';
 
 describe('API Service Game Server Query Integration', () => {
@@ -145,5 +146,66 @@ describe('API Service Game Server Query Integration', () => {
     expect(body.server.isOnline).toBe(false);
     expect(body.server.currentPlayers).toBe(0);
     expect(body.server.details.queryError).toBeDefined();
+  });
+
+  it('GET /api/v1/servers resolves public server IPs even when DB contains Global Theater fallback', async () => {
+    resetGeoCache();
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          country: 'Brazil',
+          country_code: 'BR',
+          city: 'Campinas',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )
+    );
+
+    try {
+      const registered = await app.serverRepo.register({
+        name: 'ARG - OldServers.com.ar - LATAM',
+        gameSlug: 'mohpa',
+        ipAddress: '179.199.151.14',
+        port: 13200,
+        queryPort: 13300,
+        isOnline: true,
+        region: 'global',
+        country: 'Global Theater',
+        countryCode: 'GLOBAL',
+        details: {
+          region: 'global',
+          country: 'Global Theater',
+          countryCode: 'GLOBAL',
+        },
+      });
+
+      const listRes = await app.inject({
+        method: 'GET',
+        url: '/api/v1/servers?game_slug=mohpa&is_online=true',
+      });
+      expect(listRes.statusCode).toBe(200);
+      const listBody = JSON.parse(listRes.body);
+      const latam = listBody.servers.find((s: any) => s.id === registered.id);
+      expect(latam).toBeDefined();
+      expect(latam.countryCode).toBe('BR');
+      expect(latam.country).toBe('Brazil');
+      expect(latam.city).toBe('Campinas');
+      expect(latam.region).toBe('gru');
+      expect(latam.details.countryCode).toBe('BR');
+      expect(latam.details.city).toBe('Campinas');
+
+      const detailRes = await app.inject({
+        method: 'GET',
+        url: `/api/v1/servers/${registered.id}`,
+      });
+      expect(detailRes.statusCode).toBe(200);
+      const detailBody = JSON.parse(detailRes.body);
+      expect(detailBody.server.countryCode).toBe('BR');
+      expect(detailBody.server.city).toBe('Campinas');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.restoreAllMocks();
+      resetGeoCache();
+    }
   });
 });

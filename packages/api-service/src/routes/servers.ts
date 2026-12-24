@@ -5,7 +5,7 @@
 import * as dns from 'node:dns';
 import * as net from 'node:net';
 import { FastifyPluginAsync } from 'fastify';
-import { getGameConfig, queryGameServer, resolveIpLocation, ServerHistoryRange } from '@mohpa/shared';
+import { getGameConfig, queryGameServer, resolveServerGeoAsync, ServerHistoryRange } from '@mohpa/shared';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -92,20 +92,35 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
     };
 
     const rawServers = await fastify.serverRepo.listServers(filter);
-    const servers = rawServers.map((srv) => {
-      const geo = resolveIpLocation(srv.region || srv.details?.region || srv.countryCode || srv.ipAddress);
-      const ping = srv.ping ?? srv.details?.ping ?? geo.estimatedPing;
-      const tickRate = srv.tickRate ?? srv.details?.tickRate ?? (srv.details?.rules?.sv_fps ? Number(srv.details.rules.sv_fps) : 30);
-      return toPublicServer({
-        ...srv,
-        region: srv.region || srv.details?.region || geo.region,
-        countryCode: srv.countryCode || srv.details?.countryCode || geo.countryCode,
-        country: srv.country || srv.details?.country || geo.country,
-        city: srv.city || srv.details?.city || geo.city,
-        ping,
-        tickRate,
-      });
-    });
+    const servers = await Promise.all(
+      rawServers.map(async (srv) => {
+        const geo = await resolveServerGeoAsync({
+          ipAddress: srv.ipAddress,
+          region: srv.region || srv.details?.region,
+          countryCode: srv.countryCode || srv.details?.countryCode,
+          country: srv.country || srv.details?.country,
+          city: srv.city || srv.details?.city,
+        });
+        const ping = srv.ping ?? srv.details?.ping ?? geo.estimatedPing;
+        const tickRate = srv.tickRate ?? srv.details?.tickRate ?? (srv.details?.rules?.sv_fps ? Number(srv.details.rules.sv_fps) : 30);
+        return toPublicServer({
+          ...srv,
+          region: geo.region,
+          countryCode: geo.countryCode,
+          country: geo.country,
+          city: geo.city,
+          ping,
+          tickRate,
+          details: {
+            ...(srv.details || {}),
+            region: geo.region,
+            countryCode: geo.countryCode,
+            country: geo.country,
+            ...(geo.city ? { city: geo.city } : {}),
+          },
+        });
+      })
+    );
 
     return reply.send({
       servers,
@@ -138,7 +153,13 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
       });
 
       if (queryResult.online) {
-        const geo = resolveIpLocation(server.region || server.details?.region || server.countryCode || server.ipAddress);
+        const geo = await resolveServerGeoAsync({
+          ipAddress: server.ipAddress,
+          region: server.region || server.details?.region,
+          countryCode: server.countryCode || server.details?.countryCode,
+          country: server.country || server.details?.country,
+          city: server.city || server.details?.city,
+        });
         const tickRate = Number(
           queryResult.rules?.sv_fps ||
           queryResult.rules?.tickrate ||
@@ -160,10 +181,10 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
             rules: queryResult.rules,
             ping: queryResult.ping,
             tickRate,
-            region: server.region || server.details?.region || geo.region,
-            countryCode: server.countryCode || server.details?.countryCode || geo.countryCode,
-            country: server.country || server.details?.country || geo.country,
-            city: server.city || server.details?.city || geo.city,
+            region: geo.region,
+            countryCode: geo.countryCode,
+            country: geo.country,
+            ...(geo.city ? { city: geo.city } : {}),
             queryProtocol: queryResult.protocol,
             queryPort: queryResult.queryPort,
             lastQueried: new Date().toISOString(),
@@ -173,15 +194,28 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
       }
     }
 
-    const geo = resolveIpLocation(server.region || server.details?.region || server.countryCode || server.ipAddress);
+    const geo = await resolveServerGeoAsync({
+      ipAddress: server.ipAddress,
+      region: server.region || server.details?.region,
+      countryCode: server.countryCode || server.details?.countryCode,
+      country: server.country || server.details?.country,
+      city: server.city || server.details?.city,
+    });
     const enrichedServer = toPublicServer({
       ...server,
-      region: server.region || server.details?.region || geo.region,
-      countryCode: server.countryCode || server.details?.countryCode || geo.countryCode,
-      country: server.country || server.details?.country || geo.country,
-      city: server.city || server.details?.city || geo.city,
+      region: geo.region,
+      countryCode: geo.countryCode,
+      country: geo.country,
+      city: geo.city,
       ping: server.ping ?? server.details?.ping ?? geo.estimatedPing,
       tickRate: server.tickRate ?? server.details?.tickRate ?? (server.details?.rules?.sv_fps ? Number(server.details.rules.sv_fps) : 30),
+      details: {
+        ...(server.details || {}),
+        region: geo.region,
+        countryCode: geo.countryCode,
+        country: geo.country,
+        ...(geo.city ? { city: geo.city } : {}),
+      },
     });
 
     return reply.send({
@@ -227,9 +261,23 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(404).send({ error: 'Server not found' });
     }
 
+    const historyGeo = await resolveServerGeoAsync({
+      ipAddress: history.server.ipAddress,
+      region: history.server.region || history.server.details?.region,
+      countryCode: history.server.countryCode || history.server.details?.countryCode,
+      country: history.server.country || history.server.details?.country,
+      city: history.server.city || history.server.details?.city,
+    });
+
     return reply.send({
       ...history,
-      server: toPublicServer(history.server),
+      server: toPublicServer({
+        ...history.server,
+        region: historyGeo.region,
+        countryCode: historyGeo.countryCode,
+        country: historyGeo.country,
+        city: historyGeo.city,
+      }),
     });
   });
 
@@ -255,7 +303,13 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
     });
 
     if (queryResult.online) {
-      const geo = resolveIpLocation(server.region || server.details?.region || server.countryCode || server.ipAddress);
+      const geo = await resolveServerGeoAsync({
+        ipAddress: server.ipAddress,
+        region: server.region || server.details?.region,
+        countryCode: server.countryCode || server.details?.countryCode,
+        country: server.country || server.details?.country,
+        city: server.city || server.details?.city,
+      });
       const tickRate = Number(
         queryResult.rules?.sv_fps ||
         queryResult.rules?.tickrate ||
@@ -270,10 +324,10 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
         rules: queryResult.rules,
         ping: queryResult.ping,
         tickRate,
-        region: server.region || server.details?.region || geo.region,
-        countryCode: server.countryCode || server.details?.countryCode || geo.countryCode,
-        country: server.country || server.details?.country || geo.country,
-        city: server.city || server.details?.city || geo.city,
+        region: geo.region,
+        countryCode: geo.countryCode,
+        country: geo.country,
+        ...(geo.city ? { city: geo.city } : {}),
         queryProtocol: queryResult.protocol,
         queryPort: queryResult.queryPort,
         lastQueried: new Date().toISOString(),
@@ -453,11 +507,17 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
       if (bodyPlayers !== undefined) currentPlayers = Number(bodyPlayers);
     }
 
-    const geo = resolveIpLocation(bodyRegion || bodyCountryCode || targetIp);
-    const region = bodyRegion || serverDetails.region || geo.region;
-    const countryCode = bodyCountryCode || serverDetails.countryCode || geo.countryCode;
-    const country = bodyCountry || serverDetails.country || geo.country;
-    const city = bodyCity || serverDetails.city || geo.city;
+    const geo = await resolveServerGeoAsync({
+      ipAddress: targetIp,
+      region: bodyRegion || serverDetails.region,
+      countryCode: bodyCountryCode || serverDetails.countryCode,
+      country: bodyCountry || serverDetails.country,
+      city: bodyCity || serverDetails.city,
+    });
+    const region = geo.region;
+    const countryCode = geo.countryCode;
+    const country = geo.country;
+    const city = geo.city;
     const tickRate = Number(
       bodyTickRate ||
       serverDetails.tickRate ||
