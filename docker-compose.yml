@@ -9,6 +9,11 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-centralspy}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-centralspy} -d ${POSTGRES_DB:-centralspy}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
 
   redis:
     image: redis:7-alpine
@@ -25,8 +30,10 @@ services:
     container_name: mohpa-api
     restart: unless-stopped
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-centralspy}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-centralspy}
       REDIS_URL: redis://redis:6379

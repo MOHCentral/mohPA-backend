@@ -12,7 +12,7 @@ COPY packages/db/package.json ./packages/db/
 COPY packages/api-service/package.json ./packages/api-service/
 
 # Install dependencies
-RUN npm ci || npm install
+RUN npm ci --ignore-scripts --no-audit
 
 # Copy source files
 COPY packages/shared ./packages/shared
@@ -38,12 +38,14 @@ COPY packages/shared/package.json ./packages/shared/
 COPY packages/db/package.json ./packages/db/
 COPY packages/api-service/package.json ./packages/api-service/
 
-RUN npm ci --omit=dev || npm install --omit=dev
+RUN npm ci --omit=dev --ignore-scripts --no-audit
 
 COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
 COPY --from=builder /app/packages/db/dist ./packages/db/dist
 COPY --from=builder /app/packages/db/src/migrations ./packages/db/dist/migrations
 COPY --from=builder /app/packages/api-service/dist ./packages/api-service/dist
+
+USER node
 
 EXPOSE 3000
 

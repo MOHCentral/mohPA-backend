@@ -2,6 +2,8 @@ import * as net from 'node:net';
 import * as crypto from 'node:crypto';
 
 const FINAL = '\\final\\';
+const MAX_GPSP_BUFFER_BYTES = 32 * 1024;
+const GPSP_IDLE_TIMEOUT_MS = 60_000;
 
 function encodeGs(fields: Record<string, string | number>): string {
   let body = '';
@@ -62,6 +64,7 @@ export class GsPspServer {
   private handleConnection(socket: net.Socket): void {
     this.connections.add(socket);
     socket.setNoDelay(true);
+    socket.setTimeout(GPSP_IDLE_TIMEOUT_MS);
     const remote = `${socket.remoteAddress}:${socket.remotePort}`;
     const hello = encodeGs({ lc: 1, challenge: randomChallenge(32), id: 1 });
     console.log(`[GsPsp] Connection from ${remote}`);
@@ -69,6 +72,10 @@ export class GsPspServer {
 
     let buffer = '';
     socket.on('data', (chunk) => {
+      if (buffer.length + chunk.length > MAX_GPSP_BUFFER_BYTES) {
+        socket.destroy();
+        return;
+      }
       const text = chunk.toString('latin1');
       console.log(`[GsPsp] [${remote}] << ${text.length}b`);
       buffer += text;
@@ -78,6 +85,9 @@ export class GsPspServer {
         const done = encodeGs({ bsrdone: '' });
         socket.write(done, 'ascii');
       }
+    });
+    socket.on('timeout', () => {
+      socket.destroy();
     });
     socket.on('close', () => {
       this.connections.delete(socket);

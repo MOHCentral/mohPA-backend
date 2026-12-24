@@ -6,8 +6,14 @@ import { config } from '../../config/config.js';
  * Handles pnow (Play Now / Matchmaking) subsystem commands: Start, Status.
  */
 export async function handlePnow(ctx: FeslHandlerContext): Promise<Record<string, any> | FeslPacket | void> {
-  const { packet } = ctx;
+  const { connection, packet } = ctx;
   const txn = getPacketTxn(packet);
+  if (!connection.session) {
+    return {
+      TXN: txn || 'Unknown',
+      errorContainer: [{ fieldName: 'session', fieldError: 'Not authenticated', fieldErrorCode: 2001 }],
+    };
+  }
 
   switch (txn) {
     case FESL_TXN.START: {

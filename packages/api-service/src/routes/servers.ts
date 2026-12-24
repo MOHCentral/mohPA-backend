@@ -2,12 +2,19 @@
  * mohPA Game Servers REST Routes (/api/v1/servers)
  */
 
-import * as dns from 'node:dns';
-import * as net from 'node:net';
 import { FastifyPluginAsync } from 'fastify';
-import { getGameConfig, queryGameServer, resolveServerGeoAsync, ServerHistoryRange } from '@mohpa/shared';
+import {
+  getGameConfig,
+  queryGameServer,
+  resolveAndValidateQueryHost,
+  resolveServerGeoAsync,
+  ServerHistoryRange,
+} from '@mohpa/shared';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const REFRESH_COOLDOWN_MS = 15_000;
+const STALE_OFFLINE_THRESHOLD_MS = 90_000;
+const FORBIDDEN_DETAIL_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function isValidUuid(value: unknown): value is string {
   return typeof value === 'string' && UUID_RE.test(value);
@@ -19,56 +26,17 @@ function clampInt(value: unknown, defaultVal: number, min: number, max: number):
   return Math.min(Math.max(Math.trunc(num), min), max);
 }
 
-function isDisallowedIp(ip: string): boolean {
-  const normalized = ip.trim().toLowerCase();
-  if (normalized.startsWith('::ffff:')) {
-    const mapped = normalized.slice(7);
-    return net.isIPv4(mapped) ? isDisallowedIp(mapped) : true;
+function sanitizeDetails(raw: unknown): Record<string, any> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const clean: Record<string, any> = {};
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (FORBIDDEN_DETAIL_KEYS.has(k)) continue;
+    clean[k] = v;
   }
-  if (net.isIPv4(normalized)) {
-    const parts = normalized.split('.').map((p) => Number(p));
-    if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) return true;
-    const [a, b] = parts;
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a >= 224) return true;
-    return false;
+  if (Array.isArray(clean.players)) {
+    clean.players = clean.players.slice(0, 128);
   }
-  if (net.isIPv6(normalized)) {
-    if (
-      normalized === '::' ||
-      normalized === '::1' ||
-      normalized.startsWith('0:0:0:0:0:0:0:0') ||
-      normalized.startsWith('0:0:0:0:0:0:0:1') ||
-      normalized.includes('::ffff:')
-    ) {
-      return true;
-    }
-    const firstGroup = parseInt(normalized.split(':')[0] || '0', 16);
-    if ((firstGroup & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    if ((firstGroup & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-    if ((firstGroup & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-    return false;
-  }
-  return true;
-}
-
-async function validatePublicHost(host: string): Promise<boolean> {
-  const trimmed = host.trim();
-  if (!trimmed || trimmed.length > 253) return false;
-  if (net.isIP(trimmed)) {
-    return !isDisallowedIp(trimmed);
-  }
-  try {
-    const addrs = await dns.promises.lookup(trimmed, { all: true });
-    if (!addrs || addrs.length === 0) return false;
-    return addrs.every((entry) => !isDisallowedIp(entry.address));
-  } catch {
-    return false;
-  }
+  return clean;
 }
 
 function toPublicServer<T extends { secretKey?: string }>(server: T): Omit<T, 'secretKey'> {
@@ -130,8 +98,8 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
     });
   });
 
-  // Get server details with live scoreboard & metadata (supports ?refresh=true)
-  fastify.get('/:id', async (request, reply) => {
+  // Get server details with live scoreboard & metadata (supports ?refresh=true with cooldown)
+  fastify.get('/:id', { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async (request, reply) => {
     const { id } = request.params as any;
     if (!isValidUuid(id)) {
       return reply.code(400).send({ error: 'Invalid server ID' });
@@ -142,8 +110,10 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(404).send({ error: 'Server not found' });
     }
 
-    // Optional on-demand refresh via UDP query probe
-    if (query.refresh === 'true') {
+    // Optional on-demand refresh via UDP query probe (enforces cooldown to prevent UDP amplification)
+    const lastQueriedMs = server.details?.lastQueried ? Date.parse(String(server.details.lastQueried)) : 0;
+    const withinCooldown = Number.isFinite(lastQueriedMs) && Date.now() - lastQueriedMs < REFRESH_COOLDOWN_MS;
+    if (query.refresh === 'true' && !withinCooldown) {
       const queryResult = await queryGameServer({
         host: server.ipAddress,
         port: server.port,
@@ -246,7 +216,11 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
       if (!canSeed) {
         try {
           await request.jwtVerify();
-          canSeed = Boolean((request.user as any)?.isAdmin);
+          const tokenUser = request.user as any;
+          if (tokenUser?.id) {
+            const liveUser = await fastify.userRepo.findById(String(tokenUser.id));
+            canSeed = Boolean(liveUser && !liveUser.isBanned && liveUser.isAdmin);
+          }
         } catch {
           canSeed = false;
         }
@@ -287,7 +261,6 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
     if (!isValidUuid(id)) {
       return reply.code(400).send({ error: 'Invalid server ID' });
     }
-    const { queryTimeoutMs } = (request.body as any) || {};
 
     const server = await fastify.serverRepo.findById(id);
     if (!server) {
@@ -299,7 +272,7 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
       port: server.port,
       queryPort: server.queryPort || undefined,
       gameSlug: server.gameSlug,
-      timeoutMs: clampInt(queryTimeoutMs, 2000, 100, 3000),
+      timeoutMs: 2000,
     });
 
     if (queryResult.online) {
@@ -366,14 +339,19 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
         ping: queryResult.ping,
       });
     } else {
-      await fastify.serverRepo.updateServerQuery(server.id, {
-        isOnline: false,
-        details: {
-          ...(server.details || {}),
-          queryError: queryResult.error || 'Server did not respond to UDP query probe',
-          lastQueried: new Date().toISOString(),
-        },
-      });
+      // Only mark offline if server's last successful heartbeat/query is stale (> 90s)
+      const lastActiveMs = server.lastHeartbeat ? new Date(server.lastHeartbeat).getTime() : 0;
+      const isStale = Date.now() - lastActiveMs > STALE_OFFLINE_THRESHOLD_MS;
+      if (isStale) {
+        await fastify.serverRepo.updateServerQuery(server.id, {
+          isOnline: false,
+          details: {
+            ...(server.details || {}),
+            queryError: queryResult.error || 'Server did not respond to UDP query probe',
+            lastQueried: new Date().toISOString(),
+          },
+        });
+      }
 
       const updatedServer = await fastify.serverRepo.findById(id);
       return reply.send({
@@ -385,9 +363,13 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
     }
   });
 
-  // Register dedicated server (actively queries the server via UDP)
+  // Register dedicated server (requires admin JWT or internal API key)
   fastify.post('/register', { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (request, reply) => {
     const isInternal = fastify.isInternalRequest(request);
+    if (!isInternal) {
+      await fastify.authenticateAdmin(request, reply);
+      if (reply.sent) return;
+    }
     const {
       name,
       gameSlug,
@@ -414,12 +396,12 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(400).send({ error: 'name, gameSlug, ipAddress, and port are required' });
     }
 
-    const config = getGameConfig(gameSlug);
+    const config = getGameConfig(String(gameSlug));
     if (!config) {
       return reply.code(400).send({ error: `Unknown game slug: ${gameSlug}` });
     }
 
-    const targetIp = String(ipAddress).trim();
+    const rawHost = String(ipAddress).trim();
     const targetPort = Number(port);
     const targetQueryPort = queryPort ? Number(queryPort) : 0;
 
@@ -433,12 +415,12 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
     const isProd = process.env.NODE_ENV === 'production';
     const effectiveSkipQuery = isInternal || !isProd ? Boolean(skipQuery) : false;
 
-    if (!isInternal && isProd) {
-      const allowedHost = await validatePublicHost(targetIp);
-      if (!allowedHost) {
-        return reply.code(400).send({ error: 'Invalid or disallowed server IP address' });
-      }
+    const allowPrivateHost = isInternal || !isProd;
+    const resolvedIp = await resolveAndValidateQueryHost(rawHost, allowPrivateHost);
+    if (!resolvedIp) {
+      return reply.code(400).send({ error: 'Invalid or disallowed server IP address' });
     }
+    const targetIp = resolvedIp;
 
     const existing = await fastify.serverRepo.findByIpAndPort(targetIp, targetPort);
     if (existing && !isInternal) {
@@ -449,13 +431,13 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     let queried = false;
-    let serverName = String(name).trim();
+    let serverName = String(name).trim().slice(0, 128);
     let mapName = '';
     let gameMode = '';
     let currentPlayers = 0;
-    let resolvedMaxPlayers = maxPlayers ? Number(maxPlayers) : 64;
+    let resolvedMaxPlayers = clampInt(maxPlayers, 64, 1, 128);
     let isOnline = false;
-    let serverDetails: Record<string, any> = { ...(bodyDetails || {}) };
+    let serverDetails: Record<string, any> = sanitizeDetails(bodyDetails);
 
     if (!effectiveSkipQuery) {
       const queryResult = await queryGameServer({
@@ -463,7 +445,8 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
         port: targetPort,
         queryPort: targetQueryPort || undefined,
         gameSlug: config.slug,
-        timeoutMs: clampInt(queryTimeoutMs, 1500, 100, 3000),
+        timeoutMs: clampInt(queryTimeoutMs, 1500, 500, 3000),
+        allowPrivate: allowPrivateHost,
       });
 
       if (queryResult.online) {
@@ -564,12 +547,12 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
   });
 
   // Dedicated server heartbeat update
-  fastify.post('/heartbeat', async (request, reply) => {
+  fastify.post('/heartbeat', { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async (request, reply) => {
     const secretKeyHeader = request.headers['x-server-secret'] as string;
     const body = request.body as any || {};
     const secretKey = secretKeyHeader || body.secretKey;
 
-    if (!secretKey) {
+    if (!secretKey || typeof secretKey !== 'string') {
       return reply.code(401).send({ error: 'Server secret key is required (X-Server-Secret header or secretKey in body)' });
     }
 
@@ -579,13 +562,13 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     const metadata: any = {};
-    if (body.name) metadata.name = body.name;
-    if (body.currentPlayers !== undefined) metadata.currentPlayers = Number(body.currentPlayers);
-    if (body.maxPlayers !== undefined) metadata.maxPlayers = Number(body.maxPlayers);
-    if (body.mapName) metadata.mapName = body.mapName;
-    if (body.gameMode) metadata.gameMode = body.gameMode;
-    if (body.subState) metadata.subState = body.subState;
-    if (body.details) metadata.details = body.details;
+    if (typeof body.name === 'string' && body.name.trim()) metadata.name = body.name.trim().slice(0, 128);
+    if (body.currentPlayers !== undefined) metadata.currentPlayers = clampInt(body.currentPlayers, 0, 0, 128);
+    if (body.maxPlayers !== undefined) metadata.maxPlayers = clampInt(body.maxPlayers, 64, 1, 128);
+    if (typeof body.mapName === 'string') metadata.mapName = body.mapName.slice(0, 128);
+    if (typeof body.gameMode === 'string') metadata.gameMode = body.gameMode.slice(0, 64);
+    if (typeof body.subState === 'string') metadata.subState = body.subState.slice(0, 32);
+    if (body.details && typeof body.details === 'object') metadata.details = sanitizeDetails(body.details);
 
     await fastify.serverRepo.updateHeartbeat(server.id, metadata);
 
@@ -598,7 +581,8 @@ export const serverRoutes: FastifyPluginAsync = async (fastify) => {
         gameMode: metadata.gameMode || server.gameMode || '',
       });
       if (metadata.details?.players && Array.isArray(metadata.details.players)) {
-        await fastify.serverHistoryRepo.recordPlayerSessions(server.id, metadata.details.players, 30);
+        const cap = Math.min(server.maxPlayers || 64, 128);
+        await fastify.serverHistoryRepo.recordPlayerSessions(server.id, metadata.details.players.slice(0, cap), 30, false);
       }
     }
 

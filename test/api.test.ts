@@ -303,7 +303,8 @@ describe('mohPA API Service Full REST & IPC Test Suite', () => {
       expect(body.entitlements.some((e: any) => e.gameSlug === 'mohpa')).toBe(true);
     });
 
-    it('POST /api/v1/entitlements/claim claims a CD key', async () => {
+    it('POST /api/v1/entitlements/claim claims a seeded CD key and rejects unseeded keys', async () => {
+      await app.entitlementRepo.seedKeys('mohpa', ['BF21-TEST-KEY1-ABCD']);
       const res = await app.inject({
         method: 'POST',
         url: '/api/v1/entitlements/claim',
@@ -318,6 +319,17 @@ describe('mohPA API Service Full REST & IPC Test Suite', () => {
       const body = JSON.parse(res.body);
       expect(body.success).toBe(true);
       expect(body.entitlement).toBeDefined();
+
+      const unseededRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/entitlements/claim',
+        headers: { authorization: `Bearer ${authToken}` },
+        payload: {
+          cdKey: 'UNSEEDED-FAKE-KEY',
+          gameSlug: 'mohpa',
+        },
+      });
+      expect(unseededRes.statusCode).toBe(400);
     });
   });
 
@@ -326,6 +338,7 @@ describe('mohPA API Service Full REST & IPC Test Suite', () => {
       const res = await app.inject({
         method: 'POST',
         url: '/api/v1/servers/register',
+        headers: { 'x-internal-key': INTERNAL_KEY },
         payload: {
           name: 'EU Official 2142 Titan',
           gameSlug: 'mohpa',

@@ -157,7 +157,9 @@ export class StatsRepository {
       wins: 'wins DESC, u.created_at ASC',
       playtime: 'time_played_seconds DESC, u.created_at ASC'
     };
-    const orderClause = validSorts[sortBy] || validSorts.score;
+    const orderClause = Object.prototype.hasOwnProperty.call(validSorts, sortBy)
+      ? validSorts[sortBy]
+      : validSorts.score;
 
     const sql = `
       SELECT 

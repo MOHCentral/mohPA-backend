@@ -1,12 +1,15 @@
 import * as net from 'node:net';
 import * as tls from 'node:tls';
 import { EventEmitter } from 'node:events';
-import { decodePacket, FeslPacket, HEADER_SIZE } from '@mohpa/shared';
+import { decodePacket, FeslPacket, HEADER_SIZE, MAX_PACKET_LENGTH } from '@mohpa/shared';
 import { FeslConnection } from './connection.js';
 import { TlsManager } from './tls-manager.js';
 import { Ssl2Socket } from './ssl2-socket.js';
 import { InspectorHub } from '../inspector/inspector-hub.js';
 import { config } from '../config/config.js';
+
+const MAX_CONCURRENT_CONNECTIONS = 2000;
+const MAX_CONN_BUFFER_BYTES = MAX_PACKET_LENGTH * 2;
 
 export interface PortListenerConfig {
   port: number;
@@ -114,11 +117,11 @@ export class TcpServer extends EventEmitter {
               if (isSsl2) {
                 console.log(`[TcpServer] Detected SSL 2.0 ClientHello on port ${pConfig.port} from ${rawSocket.remoteAddress}:${rawSocket.remotePort}`);
                 const certDer = this.tlsManager.getDerCertificate();
-                const certs = this.tlsManager.getCertificates();
+                const ssl2Certs = this.tlsManager.getSsl2Certificates();
                 const ssl2Socket = new Ssl2Socket({
                   rawSocket,
                   certDer,
-                  privateKeyPem: certs.key,
+                  privateKeyPem: ssl2Certs.key,
                 });
 
                 const onHandshakeTimeout = () => {
@@ -141,6 +144,9 @@ export class TcpServer extends EventEmitter {
                 });
 
                 rawSocket.emit('data', firstChunk);
+              } else if (process.env.NODE_ENV === 'production' && process.env.ALLOW_PLAINTEXT_FESL !== 'true') {
+                console.warn(`[TcpServer] Rejecting non-SSL2 plaintext connection on TLS port ${pConfig.port} from ${rawSocket.remoteAddress}:${rawSocket.remotePort}`);
+                rawSocket.destroy();
               } else {
                 console.log(`[TcpServer] Non-SSL2 data detected on port ${pConfig.port} from ${rawSocket.remoteAddress}:${rawSocket.remotePort}, treating as plain TCP`);
                 rawSocket.unshift(firstChunk);
@@ -197,6 +203,12 @@ export class TcpServer extends EventEmitter {
     serverPort: number,
     isTls: boolean
   ): void {
+    if (this.connections.size >= MAX_CONCURRENT_CONNECTIONS) {
+      console.warn(`[TcpServer] Max concurrent connections (${MAX_CONCURRENT_CONNECTIONS}) reached; dropping ${socket.remoteAddress}`);
+      socket.destroy();
+      return;
+    }
+
     const connId = `conn_${++this.connectionSeq}_${serverPort}_${socket.remotePort || 0}`;
     const connection = new FeslConnection({
       id: connId,
@@ -254,6 +266,13 @@ export class TcpServer extends EventEmitter {
    * Accumulates chunks in the connection buffer and slices out complete FESL packets.
    */
   private processIncomingChunk(connection: FeslConnection, chunk: Buffer): void {
+    if (connection.buffer.length + chunk.length > MAX_CONN_BUFFER_BYTES) {
+      console.warn(`[TcpServer] Connection buffer limit exceeded for ${connection.id}. Closing connection.`);
+      connection.buffer = Buffer.alloc(0);
+      connection.close('Buffer limit exceeded');
+      return;
+    }
+
     connection.buffer = connection.buffer.length === 0
       ? chunk
       : Buffer.concat([connection.buffer, chunk]);
@@ -263,7 +282,7 @@ export class TcpServer extends EventEmitter {
       const packetLength = connection.buffer.readUInt32BE(8);
 
       // Packet length sanity check
-      if (packetLength < HEADER_SIZE || packetLength > 10 * 1024 * 1024) {
+      if (packetLength < HEADER_SIZE || packetLength > MAX_PACKET_LENGTH) {
         console.warn(`[TcpServer] Invalid packet length ${packetLength} from connection ${connection.id}. Resetting buffer.`);
         connection.buffer = Buffer.alloc(0);
         connection.close('Invalid packet header length');

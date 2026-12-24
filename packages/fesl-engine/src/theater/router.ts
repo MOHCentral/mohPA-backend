@@ -122,6 +122,28 @@ export class TheaterRouter extends EventEmitter {
       return;
     }
 
+    const publicSubsystems = new Set<string>([
+      THEATER_SUBSYSTEMS.CONN,
+      THEATER_SUBSYSTEMS.PING,
+      THEATER_SUBSYSTEMS.ECHO,
+    ]);
+    if (!publicSubsystems.has(subsystemKey) && !connection.session) {
+      const errorPayload = {
+        TID: tid || '1',
+        errorContainer: [
+          { fieldName: 'LKEY', fieldError: 'Not authenticated', fieldErrorCode: 2001 },
+        ],
+      };
+      const responseSubtype = (packet.subtype | 0x80000000) >>> 0;
+      connection.sendPacket({
+        subsystem: packet.subsystem,
+        subtype: responseSubtype,
+        payload: errorPayload,
+      });
+      this.emit('handled', connection, packet, errorPayload);
+      return;
+    }
+
     try {
       const result = await handler(ctx);
 

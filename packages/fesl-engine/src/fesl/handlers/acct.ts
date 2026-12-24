@@ -149,15 +149,32 @@ export async function handleAcct(ctx: FeslHandlerContext): Promise<Record<string
         };
       }
 
-      const persona = await apiClient.getPersonaByName(personaName, connection.gameSlug);
-      const personaId = persona?.personaId || Math.abs(hashString(personaName)) % 100000 || 101;
+      // Verify the authenticated user actually owns the requested persona
+      const ownedPersonas = await apiClient.getPersonas(currentSession.userId, connection.gameSlug);
+      const matchedPersona = ownedPersonas.find(
+        (p) => p.name.toLowerCase() === personaName.toLowerCase()
+      );
+      if (!matchedPersona) {
+        return {
+          TXN: txn || FESL_TXN.LOGIN_PERSONA,
+          errorContainer: [
+            { fieldName: 'name', fieldError: 'Persona not found or not owned by account', fieldErrorCode: 2003 },
+          ],
+        };
+      }
+
+      const canonicalName = matchedPersona.name;
+      const personaId =
+        (matchedPersona as any).id ??
+        matchedPersona.personaId ??
+        (Math.abs(hashString(canonicalName)) % 100000 || 101);
 
       // Create a persona-scoped session in Redis
       const personaSession = await sessionStore.createSession({
         userId: currentSession.userId,
         personaId,
         username: currentSession.username,
-        personaName,
+        personaName: canonicalName,
         clientType: connection.clientType,
         ip: connection.remoteAddress,
         gameSlug: connection.gameSlug,
@@ -169,7 +186,7 @@ export async function handleAcct(ctx: FeslHandlerContext): Promise<Record<string
 
       const gsProfileId = toGsNumericId(currentSession.userId);
       try {
-        await apiClient.rememberGsProfile(personaName, connection.gameSlug || 'mohpa', gsProfileId);
+        await apiClient.rememberGsProfile(canonicalName, connection.gameSlug || 'mohpa', gsProfileId);
       } catch (err) {
         console.error(`[FESL] rememberGsProfile failed: ${(err as Error).message}`);
       }
@@ -180,7 +197,7 @@ export async function handleAcct(ctx: FeslHandlerContext): Promise<Record<string
         userId: personaSession.userId,
         profileId: personaSession.userId,
         personaId,
-        name: personaName,
+        name: canonicalName,
       };
     }
 
@@ -227,17 +244,23 @@ export async function handleAcct(ctx: FeslHandlerContext): Promise<Record<string
     }
 
     case FESL_TXN.UPDATE_ACCOUNT: {
-      const userId = connection.session?.userId;
-      if (userId) {
-        const country = getPacketString(packet, 'country');
-        const email = getPacketString(packet, 'email');
-        const language = getPacketString(packet, 'language');
-        await apiClient.updateAccountDetails(userId, {
-          ...(country ? { country } : {}),
-          ...(email ? { email } : {}),
-          ...(language ? { language } : {}),
-        });
+      if (!connection.session) {
+        return {
+          TXN: FESL_TXN.UPDATE_ACCOUNT,
+          errorContainer: [
+            { fieldName: 'session', fieldError: 'Not authenticated', fieldErrorCode: 2001 },
+          ],
+        };
       }
+      const userId = connection.session.userId;
+      const country = getPacketString(packet, 'country');
+      const email = getPacketString(packet, 'email');
+      const language = getPacketString(packet, 'language');
+      await apiClient.updateAccountDetails(userId, {
+        ...(country ? { country } : {}),
+        ...(email ? { email } : {}),
+        ...(language ? { language } : {}),
+      });
 
       return {
         TXN: FESL_TXN.UPDATE_ACCOUNT,
@@ -247,12 +270,21 @@ export async function handleAcct(ctx: FeslHandlerContext): Promise<Record<string
     case FESL_TXN.NU_LOOKUP_USER_INFO:
     case FESL_TXN.NU_LOOKUP_PERSONA:
     case FESL_TXN.NU_LOOKUP_PERSONA_BY_NAME: {
-      const requestedUsers = getPacketArray<any>(packet, 'userInfo');
+      if (!connection.session) {
+        return {
+          TXN: txn,
+          errorContainer: [
+            { fieldName: 'session', fieldError: 'Not authenticated', fieldErrorCode: 2001 },
+          ],
+        };
+      }
+      const requestedUsers = getPacketArray<any>(packet, 'userInfo').slice(0, 25);
       const results: Array<{ userName: string; userId: number | string; masterUserId: number | string; namespace: string }> = [];
 
       if (requestedUsers.length > 0) {
         for (const req of requestedUsers) {
-          const userName = typeof req === 'string' ? req : req.userName || req.name || 'Player';
+          const userName = typeof req === 'string' ? req : req?.userName || req?.name || '';
+          if (!userName) continue;
           const persona = await apiClient.getPersonaByName(userName, connection.gameSlug);
           if (persona) {
             results.push({
@@ -264,15 +296,17 @@ export async function handleAcct(ctx: FeslHandlerContext): Promise<Record<string
           }
         }
       } else {
-        const singleName = getPacketString(packet, 'userInfo.0.userName') || getPacketString(packet, 'name') || 'Player';
-        const persona = await apiClient.getPersonaByName(singleName, connection.gameSlug);
-        if (persona) {
-          results.push({
-            userName: singleName,
-            userId: persona.personaId,
-            masterUserId: persona.userId,
-            namespace: '',
-          });
+        const singleName = getPacketString(packet, 'userInfo.0.userName') || getPacketString(packet, 'name');
+        if (singleName) {
+          const persona = await apiClient.getPersonaByName(singleName, connection.gameSlug);
+          if (persona) {
+            results.push({
+              userName: singleName,
+              userId: persona.personaId,
+              masterUserId: persona.userId,
+              namespace: '',
+            });
+          }
         }
       }
 
@@ -312,6 +346,14 @@ export async function handleAcct(ctx: FeslHandlerContext): Promise<Record<string
     }
 
     case FESL_TXN.GET_TELEMETRY_TOKEN: {
+      if (!connection.session) {
+        return {
+          TXN: FESL_TXN.GET_TELEMETRY_TOKEN,
+          errorContainer: [
+            { fieldName: 'session', fieldError: 'Not authenticated', fieldErrorCode: 2001 },
+          ],
+        };
+      }
       const telemetryToken = `cs_telem_${crypto.randomBytes(16).toString('hex')}`;
       return {
         TXN: FESL_TXN.GET_TELEMETRY_TOKEN,

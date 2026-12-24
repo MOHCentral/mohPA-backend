@@ -9,6 +9,9 @@ interface InMemorySessionEntry {
   expiresAtMs: number;
 }
 
+const LKEY_RE = /^[a-zA-Z0-9_-]{6,128}$/;
+const MAX_MEMORY_SESSIONS = 10_000;
+
 export class RedisSessionStore implements SessionStore {
   private redis: Redis | null = null;
   private isRedisOnline = false;
@@ -124,7 +127,7 @@ export class RedisSessionStore implements SessionStore {
   }
 
   public async getSession(lkey: string): Promise<FeslSessionData | null> {
-    if (!lkey) return null;
+    if (!lkey || !LKEY_RE.test(lkey)) return null;
 
     if (this.isRedisOnline && this.redis) {
       try {
@@ -229,15 +232,19 @@ export class RedisSessionStore implements SessionStore {
 
     if (this.isRedisOnline && this.redis) {
       try {
-        const keys = await this.redis.keys('lkey:*');
-        for (const key of keys) {
-          const raw = await this.redis.get(key);
-          if (raw) {
-            try {
-              results.push(JSON.parse(raw));
-            } catch {}
+        let cursor = '0';
+        do {
+          const [nextCursor, keys] = await this.redis.scan(cursor, 'MATCH', 'lkey:*', 'COUNT', 100);
+          cursor = nextCursor;
+          for (const key of keys) {
+            const raw = await this.redis.get(key);
+            if (raw) {
+              try {
+                results.push(JSON.parse(raw));
+              } catch {}
+            }
           }
-        }
+        } while (cursor !== '0' && results.length < MAX_MEMORY_SESSIONS);
         return results;
       } catch (err) {
         console.warn(`[RedisSessionStore] Redis listSessions failed: ${(err as Error).message}`);
@@ -257,6 +264,15 @@ export class RedisSessionStore implements SessionStore {
   }
 
   private storeInMemory(lkey: string, data: FeslSessionData, expiresAtMs: number): void {
+    if (!this.inMemoryStore.has(lkey) && this.inMemoryStore.size >= MAX_MEMORY_SESSIONS) {
+      this.cleanupExpiredMemorySessions();
+      if (this.inMemoryStore.size >= MAX_MEMORY_SESSIONS) {
+        const oldestKey = this.inMemoryStore.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.inMemoryStore.delete(oldestKey);
+        }
+      }
+    }
     this.inMemoryStore.set(lkey, {
       data,
       expiresAtMs,

@@ -141,6 +141,18 @@ describe('Theater Subsystem Handlers & Router', () => {
   });
 
   it('handles LLST and returns lobby listing', async () => {
+    connection.attachSession({
+      lkey: 'valid_tok',
+      userId: 5,
+      personaId: 505,
+      username: 'pilot',
+      personaName: 'GunshipPro',
+      clientType: 'client',
+      ip: '127.0.0.1',
+      gameSlug: 'mohpa',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 3600000,
+    });
     const packet: FeslPacket = {
       subsystem: THEATER_SUBSYSTEMS.LLST,
       subtype: 0x00000003,
@@ -165,6 +177,18 @@ describe('Theater Subsystem Handlers & Router', () => {
   });
 
   it('handles CGAM, GLST, and GDAT lifecycle', async () => {
+    connection.attachSession({
+      lkey: 'server_tok',
+      userId: 99,
+      personaId: 9901,
+      username: 'host_srv',
+      personaName: 'HostSrv',
+      clientType: 'dedicated',
+      ip: '127.0.0.1',
+      gameSlug: 'mohpa',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 3600000,
+    });
     // 1. CGAM - Dedicated server registers
     let cgamRes: any = null;
     router.once('handled', (_conn, _req, res) => {
@@ -280,9 +304,22 @@ describe('Theater Subsystem Handlers & Router', () => {
   });
 
   it('handles UPLA (Update Player Attributes)', async () => {
+    connection.attachSession({
+      lkey: 'host_tok',
+      userId: 88,
+      personaId: 888,
+      username: 'host_srv',
+      personaName: 'HostSrv',
+      clientType: 'dedicated',
+      ip: '127.0.0.1',
+      gameSlug: 'mohpa',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 3600000,
+    });
     const game = await lobbyManager.createGame({
       name: 'UPLA Test Server',
       port: 16567,
+      hostConnection: connection,
     });
     await lobbyManager.enterGame(game.gid, connection, { pid: 888 });
 
@@ -358,6 +395,18 @@ describe('Theater Subsystem Handlers & Router', () => {
   });
 
   it('handles KICK and ECNL game leaving', async () => {
+    connection.attachSession({
+      lkey: 'player_tok',
+      userId: 99,
+      personaId: 999,
+      username: 'leaver',
+      personaName: 'Leaver',
+      clientType: 'client',
+      ip: '127.0.0.1',
+      gameSlug: 'mohpa',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 3600000,
+    });
     const game = await lobbyManager.createGame({
       name: 'Leave Test Server',
       port: 16567,

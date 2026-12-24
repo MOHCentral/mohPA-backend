@@ -4,6 +4,84 @@
  */
 
 import * as dgram from 'node:dgram';
+import * as dns from 'node:dns';
+import * as net from 'node:net';
+
+export function isDisallowedQueryIp(ip: string): boolean {
+  const normalized = ip.trim().toLowerCase();
+  // Handle IPv4-mapped IPv6 in compressed (::ffff:127.0.0.1) or expanded (0:0:0:0:0:ffff:127.0.0.1 / ::ffff:7f00:1) forms
+  const mappedIpv4Match = normalized.match(/^(?:0*:)*:?ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+  if (mappedIpv4Match) {
+    return isDisallowedQueryIp(mappedIpv4Match[1]);
+  }
+  const mappedHexMatch = normalized.match(/^(?:0*:)*:?ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+  if (mappedHexMatch) {
+    const hi = parseInt(mappedHexMatch[1], 16);
+    const lo = parseInt(mappedHexMatch[2], 16);
+    return isDisallowedQueryIp(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`);
+  }
+  if (net.isIPv4(normalized)) {
+    const parts = normalized.split('.').map((p) => Number(p));
+    if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (net.isIPv6(normalized)) {
+    if (
+      normalized === '::' ||
+      normalized === '::1' ||
+      /^(?:0+:){7}0*1?$/.test(normalized) ||
+      normalized.includes('ffff:')
+    ) {
+      return true;
+    }
+    const firstGroup = parseInt(normalized.split(':')[0] || '0', 16);
+    if ((firstGroup & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((firstGroup & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if ((firstGroup & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Resolves a host or IPv4 literal once and validates that every resolved address
+ * is a public IPv4 address (unless allowPrivate is true).
+ * Returns the validated IPv4 literal so callers never suffer DNS rebinding TOCTOU.
+ */
+export async function resolveAndValidateQueryHost(
+  host: string,
+  allowPrivate = false
+): Promise<string | null> {
+  const trimmed = host.trim();
+  if (!trimmed || trimmed.length > 253) return null;
+
+  if (net.isIP(trimmed)) {
+    if (!net.isIPv4(trimmed)) return null;
+    if (!allowPrivate && isDisallowedQueryIp(trimmed)) return null;
+    return trimmed;
+  }
+
+  try {
+    const addrs = await dns.promises.lookup(trimmed, { all: true });
+    if (!addrs || addrs.length === 0) return null;
+    if (!allowPrivate && addrs.some((entry) => isDisallowedQueryIp(entry.address))) {
+      return null;
+    }
+    const ipv4 = addrs.find((entry) => entry.family === 4 && net.isIPv4(entry.address));
+    if (!ipv4) return null;
+    if (!allowPrivate && isDisallowedQueryIp(ipv4.address)) return null;
+    return ipv4.address;
+  } catch {
+    return null;
+  }
+}
 
 export interface ScoreboardPlayer {
   name: string;
@@ -21,6 +99,7 @@ export interface GameQueryOptions {
   queryPort?: number;
   gameSlug?: string;
   timeoutMs?: number;
+  allowPrivate?: boolean;
 }
 
 export interface ServerQueryResult {
@@ -248,7 +327,10 @@ function probePort(
         done(null);
       });
 
-      socket.on('message', (msg: Buffer) => {
+      socket.on('message', (msg: Buffer, rinfo: dgram.RemoteInfo) => {
+        if (rinfo.address !== host || rinfo.port !== port) {
+          return;
+        }
         const ping = Date.now() - startTime;
         const str = msg.toString('binary');
 
@@ -291,6 +373,22 @@ export async function queryGameServer(options: GameQueryOptions): Promise<Server
   const host = options.host.trim();
   const gamePort = options.port;
   const timeoutMs = options.timeoutMs ?? 1500;
+  const allowPrivate = options.allowPrivate ?? process.env.NODE_ENV !== 'production';
+
+  const resolvedHost = await resolveAndValidateQueryHost(host, allowPrivate);
+  if (!resolvedHost) {
+    return {
+      online: false,
+      queryPort: options.queryPort || gamePort,
+      ping: 0,
+      currentPlayers: 0,
+      maxPlayers: 64,
+      protocol: 'unknown',
+      players: [],
+      rules: {},
+      error: `Invalid or disallowed target host: ${host}`,
+    };
+  }
 
   // Determine candidate ports to probe
   const candidatePorts: number[] = [];
@@ -307,11 +405,13 @@ export async function queryGameServer(options: GameQueryOptions): Promise<Server
     }
   }
 
-  // Probe all candidate ports concurrently
+  const validPorts = candidatePorts.filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
+
+  // Probe all candidate ports concurrently using the single validated IPv4 literal
   try {
     // Wrap probePort to reject on null so Promise.any can short-circuit on the first success
-    const probePromises = candidatePorts.map((port) =>
-      probePort(host, port, timeoutMs).then((res) => {
+    const probePromises = validPorts.map((port) =>
+      probePort(resolvedHost, port, timeoutMs).then((res) => {
         if (res === null) throw new Error(`Port ${port} failed or timed out`);
         return res;
       })

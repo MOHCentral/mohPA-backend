@@ -110,19 +110,16 @@ describe('GeoIP & Region Resolver', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('falls back across GeoIP providers when earlier providers fail', async () => {
+  it('falls back across HTTPS GeoIP providers when earlier provider fails', async () => {
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')
       .mockRejectedValueOnce(new Error('GeoJS timeout'))
       .mockResolvedValueOnce(
-        new Response(JSON.stringify({ success: false, message: 'rate limit' }), { status: 200 })
-      )
-      .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
-            status: 'success',
+            success: true,
             country: 'Argentina',
-            countryCode: 'AR',
+            country_code: 'AR',
             city: 'Buenos Aires',
           }),
           { status: 200 }
@@ -130,7 +127,7 @@ describe('GeoIP & Region Resolver', () => {
       );
 
     const loc = await lookupIpGeoAsync('181.10.20.30');
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(loc.countryCode).toBe('AR');
     expect(loc.country).toBe('Argentina');
     expect(loc.city).toBe('Buenos Aires');
@@ -170,7 +167,6 @@ describe('GeoIP & Region Resolver', () => {
       .spyOn(globalThis, 'fetch')
       .mockRejectedValueOnce(new Error('p1 down'))
       .mockRejectedValueOnce(new Error('p2 down'))
-      .mockRejectedValueOnce(new Error('p3 down'))
       .mockResolvedValueOnce(
         new Response(
           JSON.stringify({
@@ -184,12 +180,12 @@ describe('GeoIP & Region Resolver', () => {
 
     const failed = await lookupIpGeoAsync('200.1.2.3');
     expect(failed.countryCode).toBe('GLOBAL');
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
 
     // Within 60s negative TTL: served from cache without hitting network
     const stillCached = await lookupIpGeoAsync('200.1.2.3');
     expect(stillCached.countryCode).toBe('GLOBAL');
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
 
     // After 60s negative TTL expires: retries and succeeds
     vi.advanceTimersByTime(61_000);
@@ -198,7 +194,7 @@ describe('GeoIP & Region Resolver', () => {
     expect(healed.country).toBe('Chile');
     expect(healed.city).toBe('Santiago');
     expect(healed.flag).toBe('🇨🇱');
-    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it('resolveServerGeoAsync heals sticky Global Theater fallback values via IP lookup', async () => {

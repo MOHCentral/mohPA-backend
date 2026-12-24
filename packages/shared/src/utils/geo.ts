@@ -125,8 +125,19 @@ export const REGION_PROFILES: Record<string, { name: string; countryCode: string
 /**
  * In-memory TTL cache for IP lookups to avoid redundant API queries.
  */
+const MAX_GEO_CACHE_ENTRIES = 10000;
 const geoCache = new Map<string, GeoCacheEntry>();
 const inFlightLookups = new Map<string, Promise<LocationInfo>>();
+
+function setCachedGeo(key: string, entry: GeoCacheEntry): void {
+  if (!geoCache.has(key) && geoCache.size >= MAX_GEO_CACHE_ENTRIES) {
+    const oldestKey = geoCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      geoCache.delete(oldestKey);
+    }
+  }
+  geoCache.set(key, entry);
+}
 
 function seedStaticEntries(): void {
   // Seed cache with known infrastructure nodes
@@ -201,8 +212,14 @@ function buildLocationFromCountry(countryCodeRaw: string, countryRaw?: string, c
   const country = countryRaw?.trim() || countryCode;
   const city = cityRaw?.trim() || undefined;
   const flag = countryCodeToFlag(countryCode);
-  const region = COUNTRY_TO_REGION[countryCode] || countryCode.toLowerCase();
-  const profile = REGION_PROFILES[region] || REGION_PROFILES[countryCode.toLowerCase()];
+  const region = Object.prototype.hasOwnProperty.call(COUNTRY_TO_REGION, countryCode)
+    ? COUNTRY_TO_REGION[countryCode]
+    : countryCode.toLowerCase();
+  const profile = Object.prototype.hasOwnProperty.call(REGION_PROFILES, region)
+    ? REGION_PROFILES[region]
+    : Object.prototype.hasOwnProperty.call(REGION_PROFILES, countryCode.toLowerCase())
+      ? REGION_PROFILES[countryCode.toLowerCase()]
+      : undefined;
 
   return {
     region,
@@ -238,8 +255,8 @@ export function resolveIpLocation(ipOrRegion?: string): LocationInfo {
     return cached.info;
   }
 
-  // 2. Profile / Region key match
-  if (REGION_PROFILES[clean]) {
+  // 2. Profile / Region key match (own property only — prevents prototype lookup DoS)
+  if (Object.prototype.hasOwnProperty.call(REGION_PROFILES, clean)) {
     const p = REGION_PROFILES[clean];
     return {
       region: clean.length === 3 ? clean : p.countryCode.toLowerCase(),
@@ -362,18 +379,6 @@ async function queryGeoProviders(ip: string, timeoutMs: number): Promise<ParsedG
         };
       },
     },
-    {
-      // Tertiary fallback: ip-api.com (HTTP free tier)
-      url: `http://ip-api.com/json/${encodedIp}?fields=status,country,countryCode,city`,
-      parse: (data) => {
-        if (!data || data.status !== 'success' || !isValidIsoCountryCode(data.countryCode)) return null;
-        return {
-          countryCode: data.countryCode.trim().toUpperCase(),
-          country: typeof data.country === 'string' ? data.country.trim() : undefined,
-          city: typeof data.city === 'string' ? data.city.trim() : undefined,
-        };
-      },
-    },
   ];
 
   for (const provider of providers) {
@@ -423,12 +428,12 @@ export async function lookupIpGeoAsync(ip: string, timeoutMs = DEFAULT_LOOKUP_TI
         }
         const ipCached = getCachedGeo(lookupIp);
         if (ipCached && !ipCached.isFallback) {
-          geoCache.set(clean, ipCached);
+          setCachedGeo(clean, ipCached);
           return ipCached.info;
         }
       } catch {
         const fallback = resolveIpLocation(clean);
-        geoCache.set(clean, {
+        setCachedGeo(clean, {
           info: fallback,
           expiresAt: Date.now() + GEO_NEGATIVE_CACHE_TTL_MS,
           isFallback: isFallbackGeoValue(fallback.countryCode),
@@ -449,9 +454,9 @@ export async function lookupIpGeoAsync(ip: string, timeoutMs = DEFAULT_LOOKUP_TI
         expiresAt: Date.now() + GEO_CACHE_TTL_MS,
         isFallback: false,
       };
-      geoCache.set(clean, entry);
+      setCachedGeo(clean, entry);
       if (lookupIp !== clean) {
-        geoCache.set(lookupIp, entry);
+        setCachedGeo(lookupIp, entry);
       }
       return info;
     }
@@ -463,9 +468,9 @@ export async function lookupIpGeoAsync(ip: string, timeoutMs = DEFAULT_LOOKUP_TI
       expiresAt: Date.now() + (isFallback ? GEO_NEGATIVE_CACHE_TTL_MS : GEO_CACHE_TTL_MS),
       isFallback,
     };
-    geoCache.set(clean, entry);
+    setCachedGeo(clean, entry);
     if (lookupIp !== clean) {
-      geoCache.set(lookupIp, entry);
+      setCachedGeo(lookupIp, entry);
     }
     return fallback;
   })();
@@ -497,7 +502,7 @@ export async function resolveServerGeoAsync(
     (countryCode === 'LOCAL' || countryCode === 'LAN' || isValidIsoCountryCode(countryCode));
   const hasValidRegion =
     Boolean(region) &&
-    (Boolean(REGION_PROFILES[region!.toLowerCase()]) || isValidIsoCountryCode(region));
+    (Object.prototype.hasOwnProperty.call(REGION_PROFILES, region!.toLowerCase()) || isValidIsoCountryCode(region));
 
   if (hasValidCountryCode || hasValidRegion) {
     const base = resolveIpLocation(region || countryCode);

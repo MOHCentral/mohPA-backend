@@ -1,7 +1,15 @@
+import * as crypto from 'node:crypto';
+import { IncomingMessage } from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { InspectorPacketEvent, InspectorConnectionEvent } from '@mohpa/shared';
 import { config } from '../config/config.js';
 import { redactSensitive, redactSensitiveString } from '../utils/redact.js';
+
+function safeSecretEqual(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
 
 export class InspectorHub {
   private static instance: InspectorHub;
@@ -9,6 +17,7 @@ export class InspectorHub {
   private clients = new Set<WebSocket>();
   private recentPackets: InspectorPacketEvent[] = [];
   private maxHistory = 200;
+  private maxClients = 20;
 
   private constructor() {}
 
@@ -21,13 +30,35 @@ export class InspectorHub {
 
   public start(port: number = config.inspectorPort): void {
     if (this.wss) return;
+    if (port <= 0) return;
+
+    const bindHost = process.env.INSPECTOR_HOST || '127.0.0.1';
 
     try {
-      this.wss = new WebSocketServer({ port, host: config.host }, () => {
-        console.log(`[InspectorHub] WebSocket inspector listening on ws://${config.host}:${port}`);
+      this.wss = new WebSocketServer({ port, host: bindHost, maxPayload: 16 * 1024 }, () => {
+        console.log(`[InspectorHub] WebSocket inspector listening on ws://${bindHost}:${port}`);
       });
 
-      this.wss.on('connection', (ws: WebSocket) => {
+      this.wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
+        if (this.clients.size >= this.maxClients) {
+          ws.close(1013, 'Too many inspector clients');
+          return;
+        }
+
+        // Require internal API key header (unless in unit tests with no key configured)
+        if (config.internalApiKey) {
+          const headerKey =
+            (typeof req.headers['x-internal-api-key'] === 'string' && req.headers['x-internal-api-key']) ||
+            (typeof req.headers['x-internal-key'] === 'string' && req.headers['x-internal-key']) ||
+            (typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')
+              ? req.headers.authorization.slice(7).trim()
+              : '');
+          if (!headerKey || !safeSecretEqual(headerKey, config.internalApiKey)) {
+            ws.close(1008, 'Unauthorized');
+            return;
+          }
+        }
+
         this.clients.add(ws);
 
         // Send recent packet history on connect

@@ -94,9 +94,14 @@ describe('Database Repositories (In-Memory Engine)', () => {
         passwordHash: 'hash123'
       });
 
+      await entitlementRepo.seedKeys('mohpa', ['BF21-TEST-KEY1-XXXX']);
       const ent = await entitlementRepo.claimKey(user.id, 'BF21-TEST-KEY1-XXXX', 'mohpa');
       expect(ent).not.toBeNull();
       expect(ent?.isUsed).toBe(true);
+
+      // Unseeded CD keys must not auto-provision
+      const unseeded = await entitlementRepo.claimKey(user.id, 'FAKE-UNSEEDED-KEY', 'mohpa');
+      expect(unseeded).toBeNull();
 
       const hasGame = await entitlementRepo.hasEntitlement(user.id, 'mohpa');
       expect(hasGame).toBe(true);

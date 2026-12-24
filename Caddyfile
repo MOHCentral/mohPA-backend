@@ -8,10 +8,10 @@
         format console
     }
     handle /api* {
-        reverse_proxy api-service:3000
+        redir https://backend.mohpa.net{uri} 308
     }
     handle /ws* {
-        reverse_proxy api-service:3000
+        redir https://backend.mohpa.net{uri} 308
     }
     handle /news.xml* {
         header Connection "close"
@@ -57,6 +57,9 @@ backend.mohpa.net {
         root * /opt/mohpa
         header Cache-Control "public, max-age=0, must-revalidate"
         file_server
+    }
+    handle /internal* {
+        respond 404
     }
     handle {
         reverse_proxy api-service:3000

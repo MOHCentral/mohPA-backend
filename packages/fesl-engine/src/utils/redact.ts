@@ -8,8 +8,10 @@ const SENSITIVE_KEYS = new Set([
   'newpassword',
   'passwordhash',
   'secret',
+  'secretkey',
   'token',
   'authtoken',
+  'telemetrytoken',
   'authorization',
   'turnstiletoken',
   'encryptedinfo',
@@ -18,6 +20,9 @@ const SENSITIVE_KEYS = new Set([
   'proof',
   'response',
   'sesskey',
+  'ticket',
+  'partnerchallenge',
+  'sig',
   'jwt',
   'jwttoken',
   'internalapikey',
@@ -39,9 +44,16 @@ function redactValue(value: unknown): unknown {
   if (typeof value === 'string') return redactSensitiveString(value);
   if (Array.isArray(value)) return value.map(redactValue);
   if (typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const isPreAuth = record.TXN === 'GameSpyPreAuth' || record.txn === 'GameSpyPreAuth';
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = isSensitiveKey(k) ? REDACTED : redactValue(v);
+    for (const [k, v] of Object.entries(record)) {
+      const norm = normalizeKey(k);
+      if (isSensitiveKey(k) || (isPreAuth && norm === 'challenge')) {
+        out[k] = REDACTED;
+      } else {
+        out[k] = redactValue(v);
+      }
     }
     return out;
   }
@@ -57,10 +69,10 @@ export function redactSensitive<T>(value: T): T {
 }
 
 const FESL_SENSITIVE_KV =
-  /(^|[;\n\r&])((?:password|passwd|pass|currentPassword|newPassword|passwordHash|secret|token|authtoken|authorization|turnstileToken|encryptedInfo|lkey|lt|proof|sesskey|jwt)[^=\n\r;]*?)=([^\n\r;&]*)/gi;
+  /(^|[;\n\r&])((?:password|passwd|pass|currentPassword|newPassword|passwordHash|secretKey|secret|token|authtoken|telemetryToken|authorization|turnstileToken|encryptedInfo|lkey|lt|proof|response|sesskey|ticket|partnerChallenge|sig|jwt)[^=\n\r;]*?)=([^\n\r;&]*)/gi;
 
 const GAMESPY_SENSITIVE_KV =
-  /\\(password|passwd|pass|secret|token|authtoken|authorization|lkey|lt|proof|response|sesskey|encryptedInfo)\\[^\\]*/gi;
+  /\\(password|passwd|pass|secretKey|secret|token|authtoken|telemetryToken|authorization|lkey|lt|proof|response|sesskey|ticket|sig|encryptedInfo)\\[^\\]*/gi;
 
 /**
  * Redacts credential fields in FESL key=value and GameSpy \\key\\value dumps.

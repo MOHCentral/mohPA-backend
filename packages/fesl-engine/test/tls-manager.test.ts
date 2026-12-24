@@ -18,10 +18,14 @@ describe('TlsManager', () => {
 
     expect(options.minVersion).toBe('TLSv1');
     expect(options.maxVersion).toBe('TLSv1.3');
-    expect(options.ciphers).toContain('ALL:@SECLEVEL=0');
+    expect(options.ciphers).toContain('@SECLEVEL=0');
+    expect(options.ciphers).not.toContain('ALL:');
+    expect(options.ciphers).toContain('!aNULL');
     expect(options.honorCipherOrder).toBe(true);
     expect(options.cert).toBeDefined();
     expect(options.key).toBeDefined();
+    // SSLv2 key must be distinct from TLS key to prevent cross-protocol DROWN attacks
+    expect(tlsManager.getSsl2Certificates().key).not.toBe(tlsManager.getCertificates().key);
   });
 
   it('should create a valid secure context', () => {

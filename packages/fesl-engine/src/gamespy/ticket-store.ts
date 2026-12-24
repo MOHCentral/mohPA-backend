@@ -7,16 +7,40 @@ export interface GsPreauthRecord {
   createdAt: number;
 }
 
+const PREAUTH_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const MAX_PREAUTH_TICKETS = 10_000;
 const tickets = new Map<string, GsPreauthRecord>();
 
+function pruneExpiredTickets(now = Date.now()): void {
+  for (const [key, rec] of tickets) {
+    if (now - rec.createdAt > PREAUTH_TTL_MS) {
+      tickets.delete(key);
+    }
+  }
+}
+
 export function saveGsPreauth(record: Omit<GsPreauthRecord, 'createdAt'>): GsPreauthRecord {
-  const stored: GsPreauthRecord = { ...record, createdAt: Date.now() };
+  const now = Date.now();
+  if (tickets.size >= MAX_PREAUTH_TICKETS) {
+    pruneExpiredTickets(now);
+    if (tickets.size >= MAX_PREAUTH_TICKETS) {
+      const oldestKey = tickets.keys().next().value;
+      if (oldestKey !== undefined) tickets.delete(oldestKey);
+    }
+  }
+  const stored: GsPreauthRecord = { ...record, createdAt: now };
   tickets.set(record.ticket, stored);
   return stored;
 }
 
 export function getGsPreauth(ticket: string): GsPreauthRecord | undefined {
-  return tickets.get(ticket);
+  const rec = tickets.get(ticket);
+  if (!rec) return undefined;
+  if (Date.now() - rec.createdAt > PREAUTH_TTL_MS) {
+    tickets.delete(ticket);
+    return undefined;
+  }
+  return rec;
 }
 
 export function toGsNumericId(id: string | number): number {

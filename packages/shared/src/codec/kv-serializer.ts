@@ -16,6 +16,11 @@ export interface KVDeserializeOptions {
   urlDecode?: boolean;    // Automatically decode percent-encoded strings (default: true)
 }
 
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_PATH_DEPTH = 8;
+const MAX_KV_LINES = 2048;
+const MAX_ARRAY_INDEX = 1024;
+
 /**
  * Parses an ASCII KV payload into a structured nested JavaScript object.
  */
@@ -28,7 +33,11 @@ export function deserializeKV(
   const lines = text.split(/\r?\n/);
   const result: Record<string, any> = {};
 
+  let processed = 0;
   for (const rawLine of lines) {
+    if (processed >= MAX_KV_LINES) {
+      break;
+    }
     const line = rawLine.trim();
     if (!line || line.startsWith('#')) {
       continue;
@@ -44,6 +53,7 @@ export function deserializeKV(
 
     const parsedValue = parseValue(rawValue, { parseNumbers, parseBooleans, urlDecode });
     assignPath(result, rawKey, parsedValue);
+    processed++;
   }
 
   return normalizeArrays(result);
@@ -203,6 +213,18 @@ function formatValue(val: any, quoteStrings: boolean): string {
   return str;
 }
 
+function hasForbiddenSegment(parts: string[]): boolean {
+  if (parts.length === 0 || parts.length > MAX_PATH_DEPTH) {
+    return true;
+  }
+  for (const part of parts) {
+    if (!part || FORBIDDEN_KEYS.has(part)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Assigns a value along a dotted path, creating objects or array markers.
  */
@@ -216,14 +238,21 @@ function assignPath(target: Record<string, any>, rawPath: string, value: any): v
   }
 
   const parts = rawPath.split('.');
+  if (hasForbiddenSegment(parts)) {
+    return;
+  }
+
   let current = target;
 
   for (let i = 0; i < parts.length - 1; i++) {
     const part = parts[i];
     const nextPart = parts[i + 1];
     const isNextNumeric = /^\d+$/.test(nextPart);
+    if (isNextNumeric && parseInt(nextPart, 10) > MAX_ARRAY_INDEX) {
+      return;
+    }
 
-    if (current[part] === undefined || current[part] === null) {
+    if (!Object.prototype.hasOwnProperty.call(current, part) || current[part] === undefined || current[part] === null || typeof current[part] !== 'object') {
       current[part] = isNextNumeric ? [] : {};
     }
 
@@ -231,6 +260,9 @@ function assignPath(target: Record<string, any>, rawPath: string, value: any): v
   }
 
   const lastKey = parts[parts.length - 1];
+  if (/^\d+$/.test(lastKey) && parseInt(lastKey, 10) > MAX_ARRAY_INDEX) {
+    return;
+  }
   current[lastKey] = value;
 }
 
@@ -239,18 +271,22 @@ function assignPath(target: Record<string, any>, rawPath: string, value: any): v
  */
 function ensureArrayCapacity(target: Record<string, any>, path: string, _count: number): void {
   const parts = path.split('.');
+  if (hasForbiddenSegment(parts)) {
+    return;
+  }
+
   let current = target;
 
   for (let i = 0; i < parts.length - 1; i++) {
     const part = parts[i];
-    if (!current[part]) {
+    if (!Object.prototype.hasOwnProperty.call(current, part) || !current[part] || typeof current[part] !== 'object') {
       current[part] = {};
     }
     current = current[part];
   }
 
   const lastKey = parts[parts.length - 1];
-  if (!Array.isArray(current[lastKey])) {
+  if (!Object.prototype.hasOwnProperty.call(current, lastKey) || !Array.isArray(current[lastKey])) {
     current[lastKey] = [];
   }
 }
@@ -270,15 +306,18 @@ function normalizeArrays(obj: any): any {
   const keys = Object.keys(obj);
   if (keys.length > 0 && keys.every(k => /^\d+$/.test(k))) {
     const maxIdx = Math.max(...keys.map(k => parseInt(k, 10)));
-    const arr: any[] = [];
-    for (let i = 0; i <= maxIdx; i++) {
-      arr.push(normalizeArrays(obj[i]));
+    if (maxIdx <= MAX_ARRAY_INDEX && maxIdx < Math.max(keys.length * 4, 64)) {
+      const arr: any[] = [];
+      for (let i = 0; i <= maxIdx; i++) {
+        arr.push(normalizeArrays(obj[i]));
+      }
+      return arr;
     }
-    return arr;
   }
 
   const result: Record<string, any> = {};
   for (const [k, v] of Object.entries(obj)) {
+    if (FORBIDDEN_KEYS.has(k)) continue;
     result[k] = normalizeArrays(v);
   }
   return result;

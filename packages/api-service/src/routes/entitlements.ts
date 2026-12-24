@@ -15,17 +15,19 @@ export const entitlementRoutes: FastifyPluginAsync = async (fastify) => {
       return reply.code(400).send({ error: 'cdKey is required' });
     }
 
+    let resolvedSlug: string | undefined;
     if (gameSlug) {
-      const config = getGameConfig(gameSlug);
+      const config = getGameConfig(String(gameSlug));
       if (!config) {
         return reply.code(400).send({ error: `Unknown game slug: ${gameSlug}` });
       }
+      resolvedSlug = config.slug;
     }
 
     try {
-      const entitlement = await fastify.entitlementRepo.claimKey(userId, cdKey, gameSlug);
+      const entitlement = await fastify.entitlementRepo.claimKey(userId, cdKey, resolvedSlug);
       if (!entitlement) {
-        return reply.code(400).send({ error: 'Unable to claim this CD key' });
+        return reply.code(400).send({ error: 'Invalid or unavailable CD key' });
       }
       return reply.send({ success: true, entitlement });
     } catch (err: any) {
@@ -40,9 +42,13 @@ export const entitlementRoutes: FastifyPluginAsync = async (fastify) => {
     return reply.send({ entitlements });
   });
 
-  // Grant game license to self (dev / ease-of-use)
+  // Grant game license to self (restricted to admins in production)
   fastify.post('/grant', { preHandler: [fastify.authenticate] }, async (request, reply) => {
-    const userId = (request.user as any).id;
+    const reqUser = request.user as any;
+    if (process.env.NODE_ENV === 'production' && !reqUser?.isAdmin) {
+      return reply.code(403).send({ error: 'Forbidden: Self-granting entitlements is disabled in production' });
+    }
+    const userId = reqUser.id;
     const { gameSlug } = request.body as any || {};
 
     if (!gameSlug || typeof gameSlug !== 'string') {

@@ -6,7 +6,7 @@ const FINAL = '\\final\\';
 const COMMAND_ORDER = ['authp', 'getpid', 'getpd', 'setpd', 'newgame', 'updgame', 'auth'] as const;
 
 export type GstatsCommand =
-  | { type: 'auth'; gamename?: string; port?: string }
+  | { type: 'auth'; gamename?: string; port?: string; response?: string }
   | { type: 'newgame'; connid?: string; sesskey?: string; challenge?: string }
   | { type: 'updgame'; connid?: string; sesskey?: string; done: string; gamedata: string }
   | { type: 'getpd'; pid?: string; ptype?: string; dindex?: string; keys: string; lid?: string }
@@ -62,7 +62,12 @@ export function parseGstatsCommand(decoded: string): GstatsCommand | null {
   if (!type) return null;
 
   if (type === 'auth') {
-    return { type, gamename: field(decoded, 'gamename'), port: field(decoded, 'port') };
+    return {
+      type,
+      gamename: field(decoded, 'gamename'),
+      port: field(decoded, 'port'),
+      response: field(decoded, 'response'),
+    };
   }
   if (type === 'newgame') {
     return {

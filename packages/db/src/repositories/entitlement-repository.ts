@@ -2,6 +2,7 @@
  * mohPA Entitlement & CD Key Repository
  */
 
+import * as crypto from 'node:crypto';
 import { Entitlement } from '@mohpa/shared';
 import { DbClient } from '../client.js';
 
@@ -65,16 +66,6 @@ export class EntitlementRepository {
       return this.mapEntitlement(result.rows[0]);
     }
 
-    // Auto-generate claimed entitlement if key pattern matches and gameSlug is provided
-    if (gameSlug) {
-      return this.create({
-        userId,
-        gameSlug,
-        cdKey: cleanKey,
-        isUsed: true
-      });
-    }
-
     return null;
   }
 
@@ -97,7 +88,7 @@ export class EntitlementRepository {
       return all.find(e => e.gameSlug.toLowerCase() === gameSlug.toLowerCase())!;
     }
 
-    const pseudoKey = `${gameSlug.toUpperCase()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
+    const pseudoKey = `${gameSlug.toUpperCase()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
     return this.create({
       userId,
       gameSlug,

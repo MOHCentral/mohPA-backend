@@ -10,10 +10,10 @@ export interface CertificatePair {
 
 /**
  * Standard legacy cipher suite for EA game clients (Battlefield 2142, Heroes, P4F, Bad Company 2, etc.)
- * SECLEVEL=0 allows 1024-bit RSA and older hash algorithms needed by legacy game executables.
+ * Preferred AEAD/ECDHE suites come first; anonymous/null/export ciphers are explicitly excluded.
+ * SECLEVEL=0 at the end permits legacy TLS clients without promoting weak ciphers ahead of modern ones.
  */
 export const LEGACY_CIPHERS = [
-  'ALL:@SECLEVEL=0',
   'ECDHE-RSA-AES128-GCM-SHA256',
   'ECDHE-RSA-AES256-GCM-SHA384',
   'AES128-GCM-SHA256',
@@ -23,13 +23,17 @@ export const LEGACY_CIPHERS = [
   'AES128-SHA',
   'AES256-SHA',
   'DES-CBC3-SHA',
-  'RC4-SHA',
-  'RC4-MD5',
+  '!aNULL',
+  '!eNULL',
+  '!EXPORT',
+  '!LOW',
+  '@SECLEVEL=0',
 ].join(':');
 
 export class TlsManager {
   private static instance: TlsManager;
   private certificates: CertificatePair | null = null;
+  private ssl2Certificates: CertificatePair | null = null;
 
   private constructor() {}
 
@@ -95,9 +99,21 @@ export class TlsManager {
       }
     }
 
-    // Generate self-signed certificate on the fly with EA FESL Common Name
-    this.certificates = this.generateSelfSignedCert('mohpa.fesl.ea.com');
+    // Generate dedicated 2048-bit RSA self-signed certificate for TLS ports (separate from SSLv2 key to prevent DROWN)
+    this.certificates = this.generateSelfSignedCert('mohpa.fesl.ea.com', 2048);
     return this.certificates;
+  }
+
+  /**
+   * Returns a dedicated RSA-1024 certificate/keypair exclusively for SSL 2.0 (MOHPA 2004 DirtySDK).
+   * Kept strictly separate from the TLS private key to eliminate cross-protocol DROWN attacks.
+   */
+  public getSsl2Certificates(): CertificatePair {
+    if (this.ssl2Certificates) {
+      return this.ssl2Certificates;
+    }
+    this.ssl2Certificates = this.generateSelfSignedCert('mohpa.fesl.ea.com', 1024);
+    return this.ssl2Certificates;
   }
 
   /**
@@ -108,10 +124,10 @@ export class TlsManager {
   }
 
   /**
-   * Returns current certificate in binary DER format for SSL 2.0 / legacy handshakes.
+   * Returns SSL 2.0 certificate in binary DER format for legacy MOHPA handshakes.
    */
   public getDerCertificate(): Buffer {
-    const certs = this.getCertificates();
+    const certs = this.getSsl2Certificates();
     const b64 = certs.cert
       .replace(/-----BEGIN CERTIFICATE-----/, '')
       .replace(/-----END CERTIFICATE-----/, '')
@@ -122,10 +138,9 @@ export class TlsManager {
   /**
    * Generates a self-signed X.509 certificate and RSA private key in PEM format.
    */
-  public generateSelfSignedCert(commonName = 'mohpa.ea.com'): CertificatePair {
-    // Generate RSA 1024 key pair (1024-bit required by legacy EA DirtySDK clients like MOHPA)
+  public generateSelfSignedCert(commonName = 'mohpa.ea.com', modulusLength: 1024 | 2048 = 2048): CertificatePair {
     const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
-      modulusLength: 1024,
+      modulusLength,
       publicKeyEncoding: { type: 'spki', format: 'pem' },
       privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
     });
@@ -180,12 +195,12 @@ function createSelfSignedX509Pem(commonName: string, publicKeyPem: string, priva
     ])
   );
 
-  // Extensions: [3] EXPLICIT BasicConstraints (cA: TRUE) & SubjectAltName
+  // Extensions: [3] EXPLICIT BasicConstraints (cA: FALSE) & SubjectAltName
   const extBasicConstraints = derSequence(
     Buffer.concat([
       derOid(Buffer.from([0x55, 0x1d, 0x13])), // id-ce-basicConstraints
       derBoolean(true), // critical
-      derOctetString(derSequence(derBoolean(true))), // cA = true
+      derOctetString(derSequence(Buffer.alloc(0))), // cA defaults to FALSE
     ])
   );
 

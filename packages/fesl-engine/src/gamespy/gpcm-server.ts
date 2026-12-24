@@ -5,6 +5,15 @@ import { getGsPreauth, toGsNumericId } from './ticket-store.js';
 import { redactSensitive } from '../utils/redact.js';
 
 const FINAL = '\\final\\';
+const MAX_GPCM_BUFFER_BYTES = 32 * 1024;
+const GPCM_IDLE_TIMEOUT_MS = 120_000;
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a.toLowerCase(), 'utf8');
+  const bufB = Buffer.from(b.toLowerCase(), 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 function parseGsPacket(raw: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -74,17 +83,21 @@ export class GpcmServer {
     this.connections.add(socket);
     socket.setNoDelay(true);
     socket.setKeepAlive(true, 1000);
+    socket.setTimeout(GPCM_IDLE_TIMEOUT_MS);
     const remote = `${socket.remoteAddress}:${socket.remotePort}`;
     const serverChallenge = randomChallenge(32);
     let buffer = '';
 
     const hello = encodeGs({ lc: 1, challenge: serverChallenge, id: 1 });
-    console.log(`[GpcmServer] Connection from ${remote} challenge=${serverChallenge}`);
-    console.log(`[GpcmServer] [${remote}] SEND lc1 hex=${Buffer.from(hello, 'ascii').toString('hex')}`);
+    console.log(`[GpcmServer] Connection from ${remote}`);
     socket.write(hello, 'ascii');
 
     socket.on('data', (chunk) => {
-      console.log(`[GpcmServer] [${remote}] RAW ${chunk.length}b`);
+      if (buffer.length + chunk.length > MAX_GPCM_BUFFER_BYTES) {
+        console.warn(`[GpcmServer] [${remote}] Buffer limit exceeded; closing socket`);
+        socket.destroy();
+        return;
+      }
       buffer += chunk.toString('latin1');
       let idx: number;
       while ((idx = buffer.indexOf(FINAL)) !== -1) {
@@ -92,6 +105,10 @@ export class GpcmServer {
         buffer = buffer.slice(idx + FINAL.length);
         this.handlePacket(socket, packet, serverChallenge, remote);
       }
+    });
+
+    socket.on('timeout', () => {
+      socket.destroy();
     });
 
     socket.on('close', () => {
@@ -170,12 +187,21 @@ export class GpcmServer {
 
     const user = authtoken || nick;
     const expected = gpClientResponse(partnerChallenge, user, clientChallenge, serverChallenge);
-    if (clientResponse && clientResponse !== expected) {
-      console.warn(`[GpcmServer] [${remote}] Proof mismatch`);
+    if (!clientResponse || !timingSafeHexEqual(clientResponse, expected)) {
+      console.warn(`[GpcmServer] [${remote}] Proof mismatch or missing response — rejecting login`);
+      socket.write(encodeGs({
+        error: '',
+        err: 260,
+        errmsg: 'Invalid login proof',
+        id: fields.id || '1',
+        fatal: '',
+      }), 'ascii');
+      socket.end();
+      return;
     }
 
     const proof = gpServerProof(partnerChallenge, user, clientChallenge, serverChallenge);
-    const sesskey = (Date.now() % 1000000000) + Math.floor(Math.random() * 1000);
+    const sesskey = crypto.randomInt(100000000, 999999999);
 
     const reply = encodeGs({
       lc: 2,

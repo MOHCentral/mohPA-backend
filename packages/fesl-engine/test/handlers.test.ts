@@ -269,6 +269,16 @@ describe('FESL Subsystem Handlers & Router', () => {
   });
 
   it('handles subs.GetEntitlementByBundle and dobj.GetObjectInventory', async () => {
+    connection.attachSession({
+      lkey: 'test_session_lkey',
+      userId: 1,
+      username: 'commander',
+      clientType: 'client',
+      ip: '127.0.0.1',
+      gameSlug: 'mohpa',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 3600000,
+    });
     let subsRes: any = null;
     router.once('handled', (_conn, _req, res) => {
       subsRes = res;
@@ -307,6 +317,16 @@ describe('FESL Subsystem Handlers & Router', () => {
   });
 
   it('handles rank.GetStats and gsum.GetSessionID', async () => {
+    connection.attachSession({
+      lkey: 'test_session_lkey',
+      userId: 1,
+      username: 'commander',
+      clientType: 'client',
+      ip: '127.0.0.1',
+      gameSlug: 'mohpa',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 3600000,
+    });
     let rankRes: any = null;
     router.once('handled', (_conn, _req, res) => {
       rankRes = res;
@@ -345,6 +365,16 @@ describe('FESL Subsystem Handlers & Router', () => {
   });
 
   it('handles pnow.Start and pnow.Status', async () => {
+    connection.attachSession({
+      lkey: 'test_session_lkey',
+      userId: 1,
+      username: 'commander',
+      clientType: 'client',
+      ip: '127.0.0.1',
+      gameSlug: 'mohpa',
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 3600000,
+    });
     let pnowRes: any = null;
     router.once('handled', (_conn, _req, res) => {
       pnowRes = res;

@@ -11,7 +11,11 @@ export async function handleFsys(ctx: FeslHandlerContext): Promise<Record<string
 
   switch (txn) {
     case FESL_TXN.HELLO: {
-      const clientType = getPacketString(packet, 'clientType', 'client');
+      const requestedClientType = getPacketString(packet, 'clientType', 'client');
+      const isServerPort = connection.serverPort === config.feslServerPort;
+      const clientType = isServerPort && (requestedClientType === 'server' || requestedClientType === 'dedicated')
+        ? requestedClientType
+        : 'client';
       const sku = getPacketString(packet, 'sku', '');
       const locale = getPacketString(packet, 'locale', 'en_US');
       const domainPartition = getPacketString(packet, 'domainPartition.name', config.defaultDomainPartition);
@@ -23,7 +27,7 @@ export async function handleFsys(ctx: FeslHandlerContext): Promise<Record<string
       const game = getGameConfig(sku) || getGameConfig(domainPartition);
       connection.gameSlug = game?.slug || 'mohpa';
 
-      const isServer = clientType === 'server' || clientType === 'dedicated';
+      const isServer = isServerPort && (clientType === 'server' || clientType === 'dedicated');
       const theaterPort = isServer ? config.theaterServerPort : config.theaterClientPort;
       // MOHPA (Jabba FESL) always connect()s messengerIp:messengerPort after Hello
       // with no port==0 skip. Advertising the SSL 2.0 FESL port as messenger makes

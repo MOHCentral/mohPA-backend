@@ -2,10 +2,35 @@ import * as net from 'node:net';
 import * as crypto from 'node:crypto';
 import { GSTATS_XOR_KEY, parseGstatsBuffer, rawHexLine, xorAlign, type GstatsCommand } from './gstats-frames.js';
 import { buildStatsReport, GstatsMatchBuffer, type StatsReportBody } from './stats-ingest.js';
+import { config } from '../config/config.js';
+import { normalizeIp } from './server-registry.js';
 
 export { GSTATS_XOR_KEY };
 
 const FINAL = '\\final\\';
+const MAX_GSTATS_BUFFER_BYTES = 64 * 1024;
+const MAX_NICKS_PER_SESSION = 256;
+const GSTATS_IDLE_TIMEOUT_MS = 120_000;
+
+function isTrustedStatsPeer(remoteAddress?: string): boolean {
+  const ip = normalizeIp(remoteAddress || '');
+  if (!ip) return false;
+  if (ip === '127.0.0.1' || ip === '::1') return true;
+  if (config.publicIp && ip === normalizeIp(config.publicIp)) return true;
+  const dedicatedIp = process.env.DEDICATED_SERVER_IP;
+  if (dedicatedIp && ip === normalizeIp(dedicatedIp)) return true;
+  const extraTrusted = (process.env.GSTATS_TRUSTED_IPS || '')
+    .split(',')
+    .map((s) => normalizeIp(s.trim()))
+    .filter(Boolean);
+  if (extraTrusted.includes(ip)) return true;
+  // Allow Docker internal bridge peers (172.16.0.0/12) where dedicated container runs
+  if (ip.startsWith('172.')) {
+    const second = Number(ip.split('.')[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
 
 export function gstatsXcode(buf: Buffer): Buffer {
   return xorAlign(buf, 0);
@@ -239,11 +264,14 @@ export class GsStatsServer {
     this.connections.add(socket);
     socket.setNoDelay(true);
     socket.setKeepAlive(true, 1000);
+    socket.setTimeout(GSTATS_IDLE_TIMEOUT_MS);
     const remote = `${socket.remoteAddress}:${socket.remotePort}`;
-    const sesskey = (crypto.randomBytes(4).readUInt32BE(0) % 900000) + 100000;
+    const isTrustedPeer = isTrustedStatsPeer(socket.remoteAddress);
+    const sesskey = crypto.randomInt(100000, 999999);
     let buffer: Buffer = Buffer.alloc(0);
     const session = {
       sentSesskey: false,
+      isTrustedPeer,
       nicks: new Map<string, string>(),
       matches: new GstatsMatchBuffer(),
     };
@@ -252,6 +280,11 @@ export class GsStatsServer {
     socket.write(buildGstatsChallenge(randomChallenge(32)));
 
     socket.on('data', (chunk: Buffer) => {
+      if (buffer.length + chunk.length > MAX_GSTATS_BUFFER_BYTES) {
+        console.warn(`[GsStats] [${remote}] Buffer limit exceeded; closing socket`);
+        socket.destroy();
+        return;
+      }
       buffer = Buffer.concat([buffer, chunk]);
       const parsed = parseGstatsBuffer(buffer);
       buffer = parsed.rest;
@@ -267,6 +300,9 @@ export class GsStatsServer {
       }
     });
 
+    socket.on('timeout', () => {
+      socket.destroy();
+    });
     socket.on('close', () => {
       this.connections.delete(socket);
       console.log(`[GsStats] Connection closed ${remote}`);
@@ -298,7 +334,7 @@ export class GsStatsServer {
     socket: net.Socket,
     remote: string,
     sesskey: number,
-    session: { sentSesskey: boolean; nicks: Map<string, string>; matches: GstatsMatchBuffer },
+    session: { sentSesskey: boolean; isTrustedPeer: boolean; nicks: Map<string, string>; matches: GstatsMatchBuffer },
     command: GstatsCommand
   ): Promise<void> {
     if (command.type === 'auth') {
@@ -310,9 +346,16 @@ export class GsStatsServer {
       return;
     }
 
-    if (command.type === 'newgame') return;
+    if (command.type === 'newgame') {
+      if (!session.sentSesskey || !session.isTrustedPeer) return;
+      return;
+    }
 
     if (command.type === 'updgame') {
+      if (!session.sentSesskey || !session.isTrustedPeer) {
+        console.warn(`[GsStats] [${remote}] Rejected untrusted or unauthenticated updgame`);
+        return;
+      }
       const finalSnap = session.matches.takeFinal(command);
       if (!finalSnap || !this.api) return;
       try {
@@ -335,7 +378,9 @@ export class GsStatsServer {
     }
 
     if (command.type === 'authp') {
-      if (command.pid && command.nick) session.nicks.set(command.pid, command.nick);
+      if (command.pid && command.nick && session.nicks.size < MAX_NICKS_PER_SESSION) {
+        session.nicks.set(command.pid, command.nick);
+      }
       const reply = `\\pauthr\\${command.pid || '1'}\\lid\\${command.lid || '1'}`;
       socket.write(buildGstatsPersistReply(reply));
       return;
@@ -350,7 +395,7 @@ export class GsStatsServer {
     if (command.type === 'getpd') {
       const lid = command.lid || '1';
       const pid = command.pid || '1';
-      const keys = command.keys ? command.keys.split('\\').filter(Boolean) : [];
+      const keys = command.keys ? command.keys.split('\\').filter(Boolean).slice(0, 64) : [];
       const resolved = await this.resolvePersona(pid, session.nicks);
       const data = careerData(resolved?.stats || EMPTY_CAREER, keys);
       const unix = Math.floor(Date.now() / 1000);
@@ -362,6 +407,12 @@ export class GsStatsServer {
     if (command.type === 'setpd') {
       const lid = command.lid || '1';
       const pid = command.pid || '1';
+      if (!session.sentSesskey || !session.isTrustedPeer) {
+        console.warn(`[GsStats] [${remote}] Rejected untrusted or unauthenticated setpd`);
+        const unix = Math.floor(Date.now() / 1000);
+        socket.write(buildGstatsPersistReply(`\\setpdr\\0\\lid\\${lid}\\pid\\${pid}\\mod\\${unix}`));
+        return;
+      }
       const resolved = await this.resolvePersona(pid, session.nicks);
       if (resolved && this.api?.writePersist) {
         await this.api.writePersist(resolved.id, Number(command.kv || 0), parsePersistKv(command.data));

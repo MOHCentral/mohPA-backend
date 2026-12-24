@@ -14,7 +14,7 @@ export const GAME_PROFILES: Record<string, GameConfig> = {
     defaultFeslPort: 18020,
     skus: ['MOHPA-PC', 'MOHPA-SERVER', 'MOHPA-DEMO-PC'],
     maxPersonasPerUser: 4,
-    secretSalt: 'mohpa-fesl-secret',
+    secretSalt: process.env.FESL_SECRET_SALT || '',
     pingSites: [
       { name: 'iad', addr: '127.0.0.1', port: 18275, type: 1 },
       { name: 'fra', addr: '127.0.0.1', port: 18275, type: 1 }
@@ -31,13 +31,15 @@ export const GAME_PROFILES: Record<string, GameConfig> = {
 
 /**
  * Resolves game configuration by slug or SKU identifier.
+ * Returns undefined for unknown slugs/SKUs so callers can reject invalid inputs.
  */
 export function getGameConfig(slugOrSku: string): GameConfig | undefined {
-  if (!slugOrSku) return GAME_PROFILES['mohpa'];
+  if (!slugOrSku || typeof slugOrSku !== 'string') return undefined;
   const normalized = slugOrSku.toLowerCase().trim();
+  if (!normalized) return undefined;
 
-  // Try direct slug match
-  if (GAME_PROFILES[normalized]) {
+  // Try direct slug match (own property only)
+  if (Object.prototype.hasOwnProperty.call(GAME_PROFILES, normalized)) {
     return GAME_PROFILES[normalized];
   }
 
@@ -48,8 +50,7 @@ export function getGameConfig(slugOrSku: string): GameConfig | undefined {
     }
   }
 
-  // Default fallback for mohPA dedicated to MOHPA
-  return GAME_PROFILES['mohpa'];
+  return undefined;
 }
 
 /**

@@ -3,6 +3,19 @@ import * as crypto from 'node:crypto';
 import { getGsPreauth, toGsNumericId } from './ticket-store.js';
 
 const MOHPA_GAMEKEY = 'S6v8Lm';
+const MAX_PEERCHAT_BUFFER_BYTES = 32 * 1024;
+const PEERCHAT_IDLE_TIMEOUT_MS = 120_000;
+
+function sanitizePeerchatLogLine(line: string): string {
+  if (/^:s\s+705\s+/i.test(line)) {
+    return ':s 705 * [REDACTED] [REDACTED]';
+  }
+  if (/^(?:LOGINPREAUTH|LOGIN)\s+/i.test(line)) {
+    const cmd = line.split(/\s+/)[0];
+    return `${cmd} [REDACTED]`;
+  }
+  return line;
+}
 
 interface CryptKey {
   state: Uint8Array;
@@ -116,6 +129,7 @@ export class PeerchatServer {
   private handleConnection(socket: net.Socket): void {
     this.connections.add(socket);
     socket.setNoDelay(true);
+    socket.setTimeout(PEERCHAT_IDLE_TIMEOUT_MS);
     const remote = `${socket.remoteAddress}:${socket.remotePort}`;
     console.log(`[Peerchat] Connection from ${remote}`);
 
@@ -129,7 +143,7 @@ export class PeerchatServer {
     let buffer = Buffer.alloc(0);
 
     const sendPlain = (line: string) => {
-      console.log(`[Peerchat] [${remote}] >> ${line}`);
+      console.log(`[Peerchat] [${remote}] >> ${sanitizePeerchatLogLine(line)}`);
       const payload = Buffer.from(`${line}\r\n`, 'ascii');
       const wire = encrypted && outKey ? gsCrypt(payload, outKey) : payload;
       socket.write(wire);
@@ -141,6 +155,11 @@ export class PeerchatServer {
     };
 
     socket.on('data', (chunk) => {
+      if (buffer.length + chunk.length > MAX_PEERCHAT_BUFFER_BYTES) {
+        console.warn(`[Peerchat] [${remote}] Buffer limit exceeded; closing socket`);
+        socket.destroy();
+        return;
+      }
       const decoded = encrypted && inKey ? gsCrypt(Buffer.from(chunk), inKey) : Buffer.from(chunk);
       buffer = Buffer.concat([buffer, decoded]);
       while (true) {
@@ -151,7 +170,7 @@ export class PeerchatServer {
         if (line.endsWith('\r')) line = line.slice(0, -1);
         if (!line) continue;
         const printable = /^[\x20-\x7e]+$/.test(line);
-        console.log(`[Peerchat] [${remote}] << ${printable ? line : `hex=${Buffer.from(line, 'latin1').toString('hex')}`}`);
+        console.log(`[Peerchat] [${remote}] << ${printable ? sanitizePeerchatLogLine(line) : `hex=${Buffer.from(line, 'latin1').toString('hex')}`}`);
         const upper = line.toUpperCase();
         const parts = line.split(/\s+/);
 
@@ -207,10 +226,14 @@ export class PeerchatServer {
         if (upper.startsWith('LOGINPREAUTH') || upper.startsWith('LOGIN')) {
           const token = parts[1] || '';
           const preauth = token ? getGsPreauth(token) : undefined;
-          if (preauth?.username) {
-            nick = preauth.username;
+          if (!preauth || !preauth.username) {
+            console.warn(`[Peerchat] [${remote}] Rejected invalid or missing preauth token`);
+            sendPlain(`:s 708 * :Invalid preauth token`);
+            socket.end();
+            return;
           }
-          const userId = toGsNumericId(preauth?.userId || nick);
+          nick = preauth.username;
+          const userId = toGsNumericId(preauth.userId || nick);
           sendPlain(`:s 707 ${nick} ${userId} ${userId}`);
           continue;
         }
@@ -224,6 +247,9 @@ export class PeerchatServer {
       }
     });
 
+    socket.on('timeout', () => {
+      socket.destroy();
+    });
     socket.on('close', () => {
       this.connections.delete(socket);
       console.log(`[Peerchat] Connection closed ${remote}`);

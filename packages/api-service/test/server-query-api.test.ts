@@ -61,6 +61,7 @@ describe('API Service Game Server Query Integration', () => {
     const res = await app.inject({
       method: 'POST',
       url: '/api/v1/servers/register',
+      headers: { 'x-internal-key': 'test-internal-key-67890' },
       payload: {
         name: 'User Typed Placeholder Name',
         gameSlug: 'mohpa',
@@ -95,6 +96,7 @@ describe('API Service Game Server Query Integration', () => {
     const regRes = await app.inject({
       method: 'POST',
       url: '/api/v1/servers/register',
+      headers: { 'x-internal-key': 'test-internal-key-67890' },
       payload: {
         name: 'Test Node 2',
         gameSlug: 'mohpa',
@@ -130,6 +132,7 @@ describe('API Service Game Server Query Integration', () => {
     const res = await app.inject({
       method: 'POST',
       url: '/api/v1/servers/register',
+      headers: { 'x-internal-key': 'test-internal-key-67890' },
       payload: {
         name: 'Offline Server Node',
         gameSlug: 'mohpa',

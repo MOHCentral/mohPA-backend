@@ -580,8 +580,11 @@ export class MemoryDbClient implements DbClient {
       return numRow >= numTarget;
     }
     if (op === 'LIKE' || op === 'ILIKE') {
-      const pattern = String(targetVal).replace(/%/g, '.*');
-      return new RegExp(`^${pattern}$`, 'i').test(String(rowVal || ''));
+      const escaped = String(targetVal)
+        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        .replace(/%/g, '.*')
+        .replace(/_/g, '.');
+      return new RegExp(`^${escaped}$`, 'i').test(String(rowVal || ''));
     }
 
     return true;
@@ -712,16 +715,33 @@ export async function getDbClient(): Promise<DbClient> {
   }
 
   const forceMemory = process.env.NODE_ENV === 'test' || process.env.USE_MEMORY_DB === 'true';
+  const isProd = process.env.NODE_ENV === 'production';
 
   if (!forceMemory && process.env.DATABASE_URL) {
-    try {
+    const maxAttempts = isProd ? 5 : 1;
+    let lastError: any;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const pgClient = new PostgresDbClient(process.env.DATABASE_URL);
-      await pgClient.query('SELECT 1');
-      activeClient = pgClient;
-      return activeClient;
-    } catch (err: any) {
-      console.warn(`[DB] PostgreSQL connection failed (${err.message}). Falling back to In-Memory DB.`);
+      try {
+        await pgClient.query('SELECT 1');
+        activeClient = pgClient;
+        return activeClient;
+      } catch (err: any) {
+        lastError = err;
+        try {
+          await pgClient.close();
+        } catch {}
+        if (attempt < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, attempt * 500));
+        }
+      }
     }
+    if (isProd) {
+      throw new Error(`[DB] PostgreSQL connection failed in production: ${lastError?.message || 'unknown error'}`);
+    }
+    console.warn(`[DB] PostgreSQL connection failed (${lastError?.message}). Falling back to In-Memory DB.`);
+  } else if (isProd && !forceMemory) {
+    throw new Error('[DB] DATABASE_URL must be set in production');
   }
 
   activeClient = new MemoryDbClient();

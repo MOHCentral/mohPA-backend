@@ -62,6 +62,14 @@ export interface Ssl2SocketOptions {
   initialChunk?: Buffer;
 }
 
+const MAX_SSL2_INBUFFER_BYTES = 256 * 1024;
+const SSL_CK_RC4_128_WITH_MD5 = 0x010080;
+
+function timingSafeBufEqual(a: Buffer, b: Buffer): boolean {
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 /**
  * Full SSL 2.0 transparent duplex socket wrapper for legacy EA DirtySDK clients (MOHPA 2004).
  * Handles the 2-round-trip SSLv2 handshake and stream encryption (RC4-128 + MD5 MAC).
@@ -155,6 +163,12 @@ export class Ssl2Socket extends Duplex {
   }
 
   private handleRawData(chunk: Buffer): void {
+    if (this.inBuffer.length + chunk.length > MAX_SSL2_INBUFFER_BYTES) {
+      const err = new Error('SSL 2.0 input buffer limit exceeded');
+      this.emit('error', err);
+      this.destroy(err);
+      return;
+    }
     this.inBuffer = this.inBuffer.length === 0
       ? chunk
       : Buffer.concat([this.inBuffer, chunk]);
@@ -201,6 +215,9 @@ export class Ssl2Socket extends Duplex {
    * Parses SSL 2.0 CLIENT_HELLO and sends SERVER_HELLO.
    */
   private handleClientHello(record: Buffer): void {
+    if (record.length < 9) {
+      throw new Error(`Truncated SSL 2.0 CLIENT_HELLO (${record.length} bytes)`);
+    }
     const msgType = record[0];
     if (msgType !== SSL2_MT.CLIENT_HELLO) {
       throw new Error(`Expected CLIENT_HELLO (1), received ${msgType}`);
@@ -210,6 +227,13 @@ export class Ssl2Socket extends Duplex {
     const cipherSpecLen = record.readUInt16BE(3);
     const sessionIdLen = record.readUInt16BE(5);
     const challengeLen = record.readUInt16BE(7);
+
+    if (9 + cipherSpecLen + sessionIdLen + challengeLen > record.length) {
+      throw new Error('SSL 2.0 CLIENT_HELLO field lengths exceed record size');
+    }
+    if (challengeLen < 16 || challengeLen > 32) {
+      throw new Error(`Invalid SSL 2.0 challenge length: ${challengeLen}`);
+    }
 
     let offset = 9;
     const ciphers = record.subarray(offset, offset + cipherSpecLen);
@@ -254,29 +278,43 @@ export class Ssl2Socket extends Duplex {
    * Parses SSL 2.0 CLIENT_MASTER_KEY, derives session keys, and sends SERVER_VERIFY.
    */
   private handleClientMasterKey(record: Buffer): void {
+    if (record.length < 10) {
+      throw new Error(`Truncated SSL 2.0 CLIENT_MASTER_KEY (${record.length} bytes)`);
+    }
     const msgType = record[0];
     if (msgType !== SSL2_MT.CLIENT_MASTER_KEY) {
       throw new Error(`Expected CLIENT_MASTER_KEY (2), received ${msgType}`);
+    }
+
+    const cipherKind = (record[1] << 16) | (record[2] << 8) | record[3];
+    if (cipherKind !== SSL_CK_RC4_128_WITH_MD5) {
+      throw new Error(`Unsupported SSL 2.0 cipher kind: 0x${cipherKind.toString(16)}`);
     }
 
     const clearKeyLen = record.readUInt16BE(4);
     const encKeyLen = record.readUInt16BE(6);
     const keyArgLen = record.readUInt16BE(8);
 
-    console.log(`[Ssl2Socket] CLIENT_MASTER_KEY received: clearKeyLen=${clearKeyLen}, encKeyLen=${encKeyLen}, keyArgLen=${keyArgLen}`);
+    if (clearKeyLen !== 0) {
+      throw new Error(`Disallowed non-zero clearKeyLen in SSL 2.0 CLIENT_MASTER_KEY: ${clearKeyLen}`);
+    }
+    if (encKeyLen === 0 || 10 + clearKeyLen + encKeyLen + keyArgLen > record.length) {
+      throw new Error('SSL 2.0 CLIENT_MASTER_KEY field lengths exceed record size');
+    }
 
     const encKey = record.subarray(10 + clearKeyLen, 10 + clearKeyLen + encKeyLen);
 
-    // Decrypt RSA-1024 encrypted master key with server private key
-    this.masterKey = crypto.privateDecrypt(
-      { key: this.privateKeyPem, padding: crypto.constants.RSA_PKCS1_PADDING },
-      encKey
-    );
-
-    console.log(`[Ssl2Socket] Decrypted master key: length=${this.masterKey.length}`);
-
-    if (this.masterKey.length !== 16) {
-      throw new Error(`Invalid decrypted master key length: ${this.masterKey.length} (expected 16)`);
+    // Decrypt RSA encrypted master key; on padding/length failure substitute random 16-byte key
+    // to eliminate Bleichenbacher padding oracle side-channels (mismatch surfaces only at CLIENT_FINISHED).
+    const fallbackMasterKey = crypto.randomBytes(16);
+    try {
+      const decrypted = crypto.privateDecrypt(
+        { key: this.privateKeyPem, padding: crypto.constants.RSA_PKCS1_PADDING },
+        encKey
+      );
+      this.masterKey = decrypted.length === 16 ? decrypted : fallbackMasterKey;
+    } catch {
+      this.masterKey = fallbackMasterKey;
     }
 
     // Derive symmetric keys according to Netscape SSL 2.0 / EA DirtySDK 2004:
@@ -322,17 +360,16 @@ export class Ssl2Socket extends Duplex {
       throw new Error(`Client sent unencrypted SSL 2.0 ERROR: 0x${errCode.toString(16)}`);
     }
 
+    if (record.length < 17) {
+      throw new Error('Truncated SSL 2.0 CLIENT_FINISHED record');
+    }
     const dec = this.readCipher!.update(record);
     const mac = dec.subarray(0, 16);
     const payload = dec.subarray(16);
 
-    console.log(`[Ssl2Socket] Payload received: msgType=${payload[0]} (0x${payload[0]?.toString(16)}), length=${payload.length}`);
-
     const expectedMac = this.computeMac(this.readKey!, payload, this.readSeq);
-    console.log(`[Ssl2Socket] Verifying CLIENT_FINISHED MAC (seq=${this.readSeq})`);
 
-    if (!mac.equals(expectedMac)) {
-      // Also check with other sequence number or alternative derivation
+    if (!timingSafeBufEqual(mac, expectedMac)) {
       console.warn(`[Ssl2Socket] MAC mismatch`);
       throw new Error('CLIENT_FINISHED MAC verification failed');
     }
@@ -343,7 +380,7 @@ export class Ssl2Socket extends Duplex {
     }
 
     const clientConnId = payload.subarray(1);
-    if (!clientConnId.equals(this.connId!)) {
+    if (!timingSafeBufEqual(clientConnId, this.connId!)) {
       throw new Error('CLIENT_FINISHED connection ID mismatch');
     }
 
@@ -369,12 +406,15 @@ export class Ssl2Socket extends Duplex {
    * Decrypts an incoming application data record, verifies its MAC, and pushes plaintext to stream.
    */
   private handleApplicationRecord(record: Buffer): void {
+    if (record.length < 16) {
+      throw new Error('Truncated SSL 2.0 application record');
+    }
     const dec = this.readCipher!.update(record);
     const mac = dec.subarray(0, 16);
     const payload = dec.subarray(16);
 
     const expectedMac = this.computeMac(this.readKey!, payload, this.readSeq++);
-    if (!mac.equals(expectedMac)) {
+    if (!timingSafeBufEqual(mac, expectedMac)) {
       throw new Error('SSL 2.0 application record MAC verification failed');
     }
 

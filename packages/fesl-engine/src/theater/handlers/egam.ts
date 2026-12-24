@@ -15,28 +15,29 @@ export async function handleEgam(
   const { connection, packet, lobbyManager } = ctx;
   const tid = getPacketTxn(packet) || '1';
   const gid = getPacketNumber(packet, 'GID', 0);
-  const pid = getPacketNumber(
-    packet,
-    'PID',
-    connection.session?.personaId
-      ? Number(connection.session.personaId)
-      : connection.session?.userId
-      ? Number(connection.session.userId) * 100 + 1
-      : 0
-  );
-  const name =
-    getPacketString(packet, 'NAME') ||
-    connection.session?.personaName ||
-    connection.session?.username;
+  // Derive player identity exclusively from authenticated session; always generate ticket server-side
+  const session = connection.session;
+  if (!session) {
+    return {
+      TID: tid,
+      errorContainer: [
+        { fieldName: 'LKEY', fieldError: 'Not authenticated', fieldErrorCode: 2001 },
+      ],
+    };
+  }
+  const pid = session.personaId
+    ? Number(session.personaId)
+    : session.userId
+      ? Number(session.userId) * 100 + 1
+      : 0;
+  const name = session.personaName || session.username;
   const team = getPacketNumber(packet, 'TEAM', 0);
-  const ticket = getPacketString(packet, 'TICKET');
 
   try {
     const result = await lobbyManager.enterGame(gid, connection, {
       pid: pid || undefined,
       name: name || undefined,
       team,
-      ticket: ticket || undefined,
     });
 
     return {

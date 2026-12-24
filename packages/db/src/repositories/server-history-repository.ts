@@ -83,24 +83,29 @@ export class ServerHistoryRepository {
 
   /**
    * Records or updates active player sessions for soldiers present on the server.
+   * Does not mutate authoritative career persona_stats unless syncCareerStats is explicitly enabled.
    */
   public async recordPlayerSessions(
     serverId: string,
     players: PlayerPresenceDto[],
-    elapsedSeconds = 30
+    elapsedSeconds = 30,
+    syncCareerStats = false
   ): Promise<void> {
     if (!players || players.length === 0) return;
 
+    const boundedPlayers = players.slice(0, 128);
+    const safeElapsed = Math.max(0, Math.min(3600, Math.trunc(Number(elapsedSeconds) || 0)));
     const now = new Date();
     const activeThreshold = new Date(now.getTime() - 5 * 60 * 1000); // 5 minutes inactivity cutoff
 
-    for (const player of players) {
-      const cleanName = (player.name || '').trim();
+    for (const player of boundedPlayers) {
+      const cleanName = String(player?.name || '').trim().slice(0, 64);
       if (!cleanName) continue;
 
-      const score = Math.max(0, Number(player.score || 0));
-      const kills = Math.max(0, Number(player.kills !== undefined ? player.kills : score));
-      const deaths = Math.max(0, Number(player.deaths || 0));
+      const score = Math.max(0, Math.min(1_000_000, Number.isFinite(Number(player.score)) ? Math.trunc(Number(player.score)) : 0));
+      const rawKills = player.kills !== undefined ? Number(player.kills) : score;
+      const kills = Math.max(0, Math.min(1_000_000, Number.isFinite(rawKills) ? Math.trunc(rawKills) : 0));
+      const deaths = Math.max(0, Math.min(1_000_000, Number.isFinite(Number(player.deaths)) ? Math.trunc(Number(player.deaths)) : 0));
 
       // Check for ongoing active session
       const findSql = `
@@ -130,7 +135,7 @@ export class ServerHistoryRepository {
         `;
         await this.db.query(updateSql, [
           now.toISOString(),
-          elapsedSeconds,
+          safeElapsed,
           score,
           kills,
           deaths,
@@ -149,33 +154,34 @@ export class ServerHistoryRepository {
           score,
           kills,
           deaths,
-          elapsedSeconds,
+          safeElapsed,
           now.toISOString(),
           now.toISOString(),
         ]);
       }
 
-      // Also continuously increment career stats in persona_stats for registered personas
-      try {
-        const syncPersonaSql = `
-          UPDATE persona_stats ps
-          SET
-            time_played_seconds = ps.time_played_seconds + $1,
-            score = GREATEST(ps.score, $2),
-            kills = GREATEST(ps.kills, $3),
-            deaths = GREATEST(ps.deaths, $4)
-          FROM personas p
-          WHERE ps.persona_id = p.id AND LOWER(p.name) = LOWER($5)
-        `;
-        await this.db.query(syncPersonaSql, [
-          elapsedSeconds,
-          score,
-          kills,
-          deaths,
-          cleanName,
-        ]);
-      } catch {
-        // Ignore if query fails on mock db
+      if (syncCareerStats) {
+        try {
+          const syncPersonaSql = `
+            UPDATE persona_stats ps
+            SET
+              time_played_seconds = ps.time_played_seconds + $1,
+              score = GREATEST(ps.score, $2),
+              kills = GREATEST(ps.kills, $3),
+              deaths = GREATEST(ps.deaths, $4)
+            FROM personas p
+            WHERE ps.persona_id = p.id AND LOWER(p.name) = LOWER($5)
+          `;
+          await this.db.query(syncPersonaSql, [
+            safeElapsed,
+            score,
+            kills,
+            deaths,
+            cleanName,
+          ]);
+        } catch {
+          // Ignore if query fails on mock db
+        }
       }
     }
   }

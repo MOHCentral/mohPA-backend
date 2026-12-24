@@ -61,6 +61,8 @@ export class GameServerRepository {
         gameMode: data.gameMode,
         currentPlayers: data.currentPlayers,
         maxPlayers: data.maxPlayers,
+        secretKey: data.secretKey,
+        isRanked: data.isRanked,
         details: {
           ...(existing.details || {}),
           ...mergedDetails,
@@ -205,6 +207,14 @@ export class GameServerRepository {
       setClauses.push(`query_port = $${paramIndex++}`);
       params.push(queryResult.queryPort);
     }
+    if (queryResult.secretKey !== undefined) {
+      setClauses.push(`secret_key = $${paramIndex++}`);
+      params.push(queryResult.secretKey);
+    }
+    if (queryResult.isRanked !== undefined) {
+      setClauses.push(`is_ranked = $${paramIndex++}`);
+      params.push(queryResult.isRanked);
+    }
 
     params.push(id);
     const sql = `
@@ -271,12 +281,13 @@ export class GameServerRepository {
   }
 
   public async cleanupStaleServers(staleThresholdSeconds = 120): Promise<number> {
+    const safeSeconds = Math.max(1, Math.trunc(Number(staleThresholdSeconds) || 120));
     const sql = `
       UPDATE game_servers
       SET is_online = FALSE
-      WHERE is_online = TRUE AND last_heartbeat < (NOW() - INTERVAL '${staleThresholdSeconds} seconds')
+      WHERE is_online = TRUE AND last_heartbeat < (NOW() - ($1 * INTERVAL '1 second'))
     `;
-    const result = await this.db.query(sql);
+    const result = await this.db.query(sql, [safeSeconds]);
     return result.rowCount;
   }
 

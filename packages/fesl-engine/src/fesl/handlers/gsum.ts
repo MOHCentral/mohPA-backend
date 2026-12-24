@@ -6,8 +6,14 @@ import { FeslHandlerContext, getPacketString, getPacketTxn } from '../types.js';
  * Handles gsum (game summary & match reports) subsystem commands: GetSessionID, GetGameSummary.
  */
 export async function handleGsum(ctx: FeslHandlerContext): Promise<Record<string, any> | FeslPacket | void> {
-  const { packet } = ctx;
+  const { connection, packet } = ctx;
   const txn = getPacketTxn(packet);
+  if (!connection.session) {
+    return {
+      TXN: txn || 'Unknown',
+      errorContainer: [{ fieldName: 'session', fieldError: 'Not authenticated', fieldErrorCode: 2001 }],
+    };
+  }
 
   switch (txn) {
     case FESL_TXN.GET_SESSION_ID: {

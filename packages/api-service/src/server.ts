@@ -45,6 +45,7 @@ declare module 'fastify' {
     inspectorHub: InspectorHub;
     turnstileSecret: string;
     turnstileRequired: boolean;
+    issueInspectorTicket: (userId: string) => string;
     isInternalRequest: (request: FastifyRequest) => boolean;
     authenticate: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
     authenticateAdmin: (request: FastifyRequest, reply: FastifyReply) => Promise<void>;
@@ -62,20 +63,53 @@ export interface ServerOptions {
 }
 
 function safeEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a);
-  const bufB = Buffer.from(b);
-  if (bufA.length !== bufB.length) return false;
-  return crypto.timingSafeEqual(bufA, bufB);
+  const digestA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const digestB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(digestA, digestB);
 }
 
+const WS_TICKET_TTL_MS = 30_000;
+const MAX_WS_TICKETS = 500;
+
 export async function buildServer(options: ServerOptions = {}): Promise<FastifyInstance> {
+  const trustProxyHops = Number.isInteger(Number(process.env.TRUST_PROXY_HOPS)) && Number(process.env.TRUST_PROXY_HOPS) >= 0
+    ? Number(process.env.TRUST_PROXY_HOPS)
+    : 1;
   const server = Fastify({
-    logger: options.logger ?? false,
-    trustProxy: true
+    logger: options.logger
+      ? {
+          redact: {
+            paths: [
+              'req.headers.authorization',
+              'req.headers["x-internal-key"]',
+              'req.headers["x-internal-api-key"]',
+              'req.headers["x-server-secret"]',
+            ],
+            censor: '[REDACTED]',
+          },
+        }
+      : false,
+    trustProxy: (_address: string, hop: number) => hop <= trustProxyHops,
+    bodyLimit: 256 * 1024,
   });
 
   const isProd = process.env.NODE_ENV === 'production';
   const isTest = process.env.NODE_ENV === 'test';
+
+  server.setErrorHandler((error, _request, reply) => {
+    const errObj = error as { statusCode?: number; message?: string };
+    const statusCode = typeof errObj?.statusCode === 'number' ? errObj.statusCode : 500;
+    const message = typeof errObj?.message === 'string' ? errObj.message : 'Request error';
+    if (statusCode >= 500) {
+      server.log.error(error);
+      return reply.code(statusCode).send({
+        error: isProd ? 'Internal server error' : message || 'Internal server error',
+      });
+    }
+    return reply.code(statusCode).send({
+      error: message,
+    });
+  });
   const dbClient = options.db || (await getDbClient());
 
   const jwtSecret = options.jwtSecret || process.env.JWT_SECRET || (isTest ? 'test-jwt-secret' : undefined);
@@ -154,7 +188,39 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     timeWindow: '1 minute'
   });
 
-  await server.register(websocket);
+  await server.register(websocket, {
+    options: {
+      maxPayload: 64 * 1024,
+    },
+  });
+
+  const wsTickets = new Map<string, { userId: string; expiresAt: number }>();
+
+  const issueInspectorTicket = (userId: string): string => {
+    const now = Date.now();
+    for (const [key, entry] of wsTickets.entries()) {
+      if (now >= entry.expiresAt) {
+        wsTickets.delete(key);
+      }
+    }
+    if (wsTickets.size >= MAX_WS_TICKETS) {
+      const oldest = wsTickets.keys().next().value;
+      if (oldest) wsTickets.delete(oldest);
+    }
+    const ticket = crypto.randomBytes(24).toString('hex');
+    wsTickets.set(ticket, { userId, expiresAt: now + WS_TICKET_TTL_MS });
+    return ticket;
+  };
+
+  const consumeInspectorTicket = (ticket: string): string | null => {
+    const entry = wsTickets.get(ticket);
+    if (!entry) return null;
+    wsTickets.delete(ticket);
+    if (Date.now() >= entry.expiresAt) return null;
+    return entry.userId;
+  };
+
+  server.decorate('issueInspectorTicket', issueInspectorTicket);
 
   const isInternalRequest = (request: FastifyRequest): boolean => {
     const rawKey = request.headers['x-internal-key'] || request.headers['x-internal-api-key'];
@@ -162,27 +228,62 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     return Boolean(key) && safeEqual(key, internalApiKey);
   };
 
-  // Authentication Decorators
+  // Authentication Decorators (enforce live DB ban and role checks on every request)
   server.decorate('isInternalRequest', isInternalRequest);
 
   server.decorate('authenticate', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
       await request.jwtVerify();
-    } catch (err: any) {
+    } catch {
       return reply.code(401).send({ error: 'Unauthorized: Invalid or missing token' });
     }
+    const tokenUser = request.user as any;
+    if (!tokenUser?.id) {
+      return reply.code(401).send({ error: 'Unauthorized: Invalid token payload' });
+    }
+    const liveUser = await userRepo.findById(String(tokenUser.id));
+    if (!liveUser) {
+      return reply.code(401).send({ error: 'Unauthorized: Account no longer exists' });
+    }
+    if (liveUser.isBanned) {
+      return reply.code(403).send({ error: 'Forbidden: This account has been suspended' });
+    }
+    request.user = {
+      ...tokenUser,
+      id: liveUser.id,
+      username: liveUser.username,
+      email: liveUser.email,
+      isAdmin: liveUser.isAdmin,
+    };
   });
 
   server.decorate('authenticateAdmin', async (request: FastifyRequest, reply: FastifyReply) => {
     try {
       await request.jwtVerify();
-      const user = request.user as any;
-      if (!user || !user.isAdmin) {
-        return reply.code(403).send({ error: 'Forbidden: Admin privileges required' });
-      }
-    } catch (err: any) {
+    } catch {
       return reply.code(401).send({ error: 'Unauthorized: Invalid or missing token' });
     }
+    const tokenUser = request.user as any;
+    if (!tokenUser?.id) {
+      return reply.code(401).send({ error: 'Unauthorized: Invalid token payload' });
+    }
+    const liveUser = await userRepo.findById(String(tokenUser.id));
+    if (!liveUser) {
+      return reply.code(401).send({ error: 'Unauthorized: Account no longer exists' });
+    }
+    if (liveUser.isBanned) {
+      return reply.code(403).send({ error: 'Forbidden: This account has been suspended' });
+    }
+    if (!liveUser.isAdmin) {
+      return reply.code(403).send({ error: 'Forbidden: Admin privileges required' });
+    }
+    request.user = {
+      ...tokenUser,
+      id: liveUser.id,
+      username: liveUser.username,
+      email: liveUser.email,
+      isAdmin: liveUser.isAdmin,
+    };
   });
 
   server.decorate('authenticateInternal', async (request: FastifyRequest, reply: FastifyReply) => {
@@ -192,13 +293,20 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
   });
 
   // Health and System Check
-  server.get('/health', async () => {
-    return {
-      status: 'OK',
+  server.get('/health', async (_request, reply) => {
+    let dbConnected = false;
+    try {
+      await dbClient.query('SELECT 1');
+      dbConnected = true;
+    } catch {
+      dbConnected = false;
+    }
+    return reply.code(dbConnected ? 200 : 503).send({
+      status: dbConnected ? 'OK' : 'DEGRADED',
       timestamp: new Date().toISOString(),
       uptime: process.uptime(),
-      dbConnected: true
-    };
+      dbConnected,
+    });
   });
 
   server.get('/', async () => {
@@ -228,31 +336,45 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
   await server.register(internalRoutes, { prefix: '/internal' });
   await server.register(newsRoutes);
 
-  // Register WebSocket Inspector Route (admin JWT or internal key required)
+  // Register WebSocket Inspector Route (internal key, Bearer admin JWT, or short-lived single-use ticket)
   server.get('/ws/inspector', { websocket: true }, async (socket, req) => {
     if (!isInternalRequest(req)) {
       const authHeader = req.headers.authorization;
-      const queryToken = (req.query as Record<string, unknown> | undefined)?.token;
-      const bearerToken =
-        typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
-          ? authHeader.slice(7).trim()
-          : typeof queryToken === 'string'
-            ? queryToken.trim()
-            : '';
+      const queryTicket = (req.query as Record<string, unknown> | undefined)?.ticket;
 
-      if (!bearerToken) {
+      let verifiedUserId: string | null = null;
+
+      if (typeof queryTicket === 'string' && queryTicket.trim()) {
+        verifiedUserId = consumeInspectorTicket(queryTicket.trim());
+        if (!verifiedUserId) {
+          socket.close(1008, 'Unauthorized');
+          return;
+        }
+      } else if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+        const bearerToken = authHeader.slice(7).trim();
+        if (!bearerToken) {
+          socket.close(1008, 'Unauthorized');
+          return;
+        }
+        try {
+          const payload = server.jwt.verify(bearerToken) as { id?: string; isAdmin?: boolean };
+          if (!payload?.id || !payload?.isAdmin) {
+            socket.close(1008, 'Forbidden');
+            return;
+          }
+          verifiedUserId = String(payload.id);
+        } catch {
+          socket.close(1008, 'Unauthorized');
+          return;
+        }
+      } else {
         socket.close(1008, 'Unauthorized');
         return;
       }
 
-      try {
-        const payload = server.jwt.verify(bearerToken) as { isAdmin?: boolean };
-        if (!payload?.isAdmin) {
-          socket.close(1008, 'Forbidden');
-          return;
-        }
-      } catch {
-        socket.close(1008, 'Unauthorized');
+      const liveUser = await userRepo.findById(verifiedUserId);
+      if (!liveUser || liveUser.isBanned || !liveUser.isAdmin) {
+        socket.close(1008, 'Forbidden');
         return;
       }
     }

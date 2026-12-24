@@ -144,9 +144,8 @@ describe('TCP / TLS Server End-to-End Test', () => {
       });
     });
 
-    // Construct a packet and split it into 3 small fragments
-    const fullPacket = encodePacket(FESL_SUBSYSTEMS.FSYS, 0x00000001, {
-      TXN: FESL_TXN.PING,
+    // Construct a Theater PING packet on the Theater TCP port and split it into 3 small fragments
+    const fullPacket = encodePacket('PING', 0x00000001, {
       TID: 'fragmented_test_999',
     });
 
@@ -161,8 +160,8 @@ describe('TCP / TLS Server End-to-End Test', () => {
     client.write(part3);
 
     const res = await packetPromise;
-    expect(res.header.subsystem).toBe('fsys');
-    expect(res.payload.TXN).toBe('Ping');
+    expect(res.header.subsystem).toBe('PING');
+    expect(res.payload.TIME).toBeDefined();
     expect(res.payload.TID).toBe('fragmented_test_999');
 
     client.end();

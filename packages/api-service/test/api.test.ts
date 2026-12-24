@@ -180,10 +180,24 @@ describe('mohPA API Service Integration Tests', () => {
   });
 
   describe('Servers Routes (/api/v1/servers)', () => {
-    it('POST /api/v1/servers/register creates server and secretKey', async () => {
+    it('POST /api/v1/servers/register rejects unauthenticated callers and allows internal/admin', async () => {
+      const unauthRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/servers/register',
+        payload: {
+          name: 'Unauthorized Server',
+          gameSlug: 'mohpa',
+          ipAddress: '10.0.0.1',
+          port: 13200,
+          maxPlayers: 64
+        }
+      });
+      expect(unauthRes.statusCode).toBe(401);
+
       const res = await app.inject({
         method: 'POST',
         url: '/api/v1/servers/register',
+        headers: { 'x-internal-key': 'test-internal-key-67890' },
         payload: {
           name: 'Pacific Theater Official Server',
           gameSlug: 'mohpa',

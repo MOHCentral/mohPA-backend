@@ -26,8 +26,8 @@ describe('Game Configurations', () => {
     const demoConfig = getGameConfig('MOHPA-DEMO-PC');
     expect(demoConfig?.slug).toBe('mohpa');
 
-    // Fallback resolving
-    const fallback = getGameConfig('unknown-sku');
-    expect(fallback?.slug).toBe('mohpa');
+    // Unknown slugs/SKUs must be rejected rather than falling back silently
+    const unknown = getGameConfig('unknown-sku');
+    expect(unknown).toBeUndefined();
   });
 });

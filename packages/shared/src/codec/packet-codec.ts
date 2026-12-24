@@ -6,6 +6,8 @@ import { FeslHeader } from '../types/index.js';
 import { deserializeKV, serializeKV, KVDeserializeOptions, KVSerializeOptions } from './kv-serializer.js';
 
 export const HEADER_SIZE = 12;
+export const MAX_PACKET_LENGTH = 256 * 1024;
+export const MAX_FRAMING_BUFFER_SIZE = 512 * 1024;
 
 export const FESL_SUBTYPE_RESPONSE_MASK = 0x80000000;
 export const FESL_SUBTYPE_EVENT_MASK = 0xC0000000;
@@ -110,6 +112,10 @@ export function decodePacket(
   const subtype = buffer.readUInt32BE(4);
   const packetLength = buffer.readUInt32BE(8);
 
+  if (packetLength < HEADER_SIZE || packetLength > MAX_PACKET_LENGTH) {
+    throw new Error(`Invalid packet length: ${packetLength}`);
+  }
+
   if (buffer.length < packetLength) {
     return null; // Incomplete packet
   }
@@ -142,6 +148,10 @@ export class PacketFramingBuffer {
    */
   public push(chunk: Buffer): void {
     if (chunk.length === 0) return;
+    if (this.buffer.length + chunk.length > MAX_FRAMING_BUFFER_SIZE) {
+      this.clear();
+      throw new Error(`Packet framing buffer exceeded limit (${MAX_FRAMING_BUFFER_SIZE} bytes)`);
+    }
     this.buffer = Buffer.concat([this.buffer, chunk]);
   }
 
@@ -155,7 +165,11 @@ export class PacketFramingBuffer {
 
     const packetLength = this.buffer.readUInt32BE(8);
 
-    // Sanity check on minimum packet length
+    // Sanity check on packet length bounds
+    if (packetLength > MAX_PACKET_LENGTH) {
+      this.clear();
+      throw new Error(`Invalid framed packet length: ${packetLength}`);
+    }
     if (packetLength < HEADER_SIZE) {
       // Corrupt stream: advance by 1 byte to attempt resync
       this.buffer = this.buffer.subarray(1);

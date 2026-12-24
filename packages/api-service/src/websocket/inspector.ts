@@ -23,11 +23,17 @@ export class InspectorHub {
   private clients: Set<InspectorClient> = new Set();
   private packetHistory: PacketInspectorEvent[] = [];
   private maxHistoryLength = 500;
+  private maxClients = 50;
 
   /**
    * Registers a new WebSocket connection to the inspector.
    */
   public handleConnection(ws: WebSocket): void {
+    if (this.clients.size >= this.maxClients) {
+      ws.close(1013, 'Too many inspector clients');
+      return;
+    }
+
     const client: InspectorClient = {
       ws,
       filter: {},
@@ -56,7 +62,14 @@ export class InspectorHub {
         const msg = JSON.parse(str);
 
         if (msg.action === 'filter') {
-          client.filter = msg.filter || {};
+          const raw = msg.filter && typeof msg.filter === 'object' ? msg.filter : {};
+          const nextFilter: InspectorFilter = {};
+          if (raw.protocol === 'FESL' || raw.protocol === 'THEATER') nextFilter.protocol = raw.protocol;
+          if (raw.direction === 'INCOMING' || raw.direction === 'OUTGOING') nextFilter.direction = raw.direction;
+          if (typeof raw.subsystem === 'string') nextFilter.subsystem = raw.subsystem.slice(0, 64);
+          if (typeof raw.clientIp === 'string') nextFilter.clientIp = raw.clientIp.slice(0, 64);
+          if (typeof raw.gameSlug === 'string') nextFilter.gameSlug = raw.gameSlug.slice(0, 32);
+          client.filter = nextFilter;
           this.sendJson(ws, { type: 'FILTER_UPDATED', filter: client.filter });
         } else if (msg.action === 'clear_history') {
           this.packetHistory = [];

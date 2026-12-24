@@ -35,7 +35,8 @@ export function handleGsUdpMessage(
   if (first === 0x03 && msg.length >= 5) {
     const kv = parseQr2KeyValues(msg.subarray(5));
     const port = parseInt(kv.localport || String(rinfo.port), 10);
-    const gamename = kv.gamename || 'mohpa';
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    const gamename = (kv.gamename || 'mohpa').slice(0, 32);
     if (kv.statechanged === '2') {
       registry.remove(rinfo.address, port, gamename);
       return null;
@@ -48,7 +49,8 @@ export function handleGsUdpMessage(
   if (text.includes('\\heartbeat\\')) {
     const kv = parseGsKeyValues(text);
     const port = parseInt(kv.heartbeat || kv.port || String(rinfo.port), 10);
-    const gamename = kv.gamename || 'mohpa';
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    const gamename = (kv.gamename || 'mohpa').slice(0, 32);
     registry.upsert({ ip: rinfo.address, port, gamename });
     return QR1_SECURE;
   }

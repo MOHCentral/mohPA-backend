@@ -173,15 +173,36 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
     });
   });
 
-  // Update user demographic details by ID
+  // Update user demographic details by ID (strictly allowlisted demographic fields; never returns passwordHash)
   fastify.put('/users/:id', async (request, reply) => {
     const { id } = request.params as any;
-    const updates = request.body as any || {};
+    const raw = (request.body as any) || {};
+    const updates: { email?: string; countryCode?: string; dob?: string } = {};
+    if (typeof raw.email === 'string' && raw.email.trim()) {
+      updates.email = raw.email.trim().toLowerCase();
+    }
+    if (typeof raw.countryCode === 'string' && raw.countryCode.trim()) {
+      updates.countryCode = raw.countryCode.trim().toUpperCase().slice(0, 4);
+    }
+    if (typeof raw.dob === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.dob)) {
+      updates.dob = raw.dob;
+    }
+
     const user = await fastify.userRepo.update(id, updates);
     if (!user) {
       return reply.code(404).send({ error: 'User not found' });
     }
-    return reply.send(user);
+    return reply.send({
+      id: user.id,
+      username: user.username,
+      email: user.email,
+      countryCode: user.countryCode,
+      dob: user.dob,
+      isAdmin: user.isAdmin,
+      isBanned: user.isBanned,
+      createdAt: user.createdAt,
+      updatedAt: user.updatedAt,
+    });
   });
 
   // Post-match telemetry reporting (dedicated-server snapshot or legacy single persona)

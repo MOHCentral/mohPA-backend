@@ -55,6 +55,14 @@ export class LobbyManager {
    * Registers a dedicated game server session (CGAM).
    */
   public async createGame(params: CreateGameParams): Promise<TheaterGameSession> {
+    // Prevent a single host connection from leaking multiple orphaned games
+    if (params.hostConnection) {
+      const priorGid = this.connToGameHost.get(params.hostConnection.id);
+      if (priorGid !== undefined) {
+        this.removeGame(priorGid);
+      }
+    }
+
     const gid = this.nextGid++;
     const lid = params.lid ?? 1;
     const ip = params.ip || params.hostConnection?.remoteAddress || '127.0.0.1';
@@ -300,7 +308,7 @@ export class LobbyManager {
       slot++;
     }
 
-    const ticket = params?.ticket || crypto.randomBytes(8).toString('hex');
+    const ticket = crypto.randomBytes(8).toString('hex');
     const now = Date.now();
 
     const player: TheaterPlayer = {

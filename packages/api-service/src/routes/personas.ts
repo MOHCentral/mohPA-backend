@@ -62,7 +62,7 @@ export const personaRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     // Check user's persona limit for this game
-    const currentCount = await fastify.personaRepo.countByUserIdAndGame(userId, cleanSlug);
+    const currentCount = await fastify.personaRepo.countByUserIdAndGame(userId, config.slug);
     if (currentCount >= config.maxPersonasPerUser) {
       return reply.code(400).send({
         error: `Maximum limit of ${config.maxPersonasPerUser} personas reached for ${config.name}`
@@ -70,14 +70,14 @@ export const personaRoutes: FastifyPluginAsync = async (fastify) => {
     }
 
     // Check name availability within this game
-    const existing = await fastify.personaRepo.findByNameAndGame(cleanName, cleanSlug);
+    const existing = await fastify.personaRepo.findByNameAndGame(cleanName, config.slug);
     if (existing) {
       return reply.code(409).send({ error: 'Persona name is already taken for this game' });
     }
 
     const persona = await fastify.personaRepo.create({
       userId,
-      gameSlug: cleanSlug,
+      gameSlug: config.slug,
       name: cleanName
     });
 

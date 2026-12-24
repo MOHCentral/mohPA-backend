@@ -48,6 +48,7 @@ export class FeslEngineServer {
   public readonly peerchatServer: PeerchatServer;
   public readonly peerchatServerAlt: PeerchatServer;
   public readonly serverRegistry: GameServerRegistry;
+  private theaterPorts = new Set<number>([config.theaterClientPort, config.theaterServerPort]);
   private seedTimer: NodeJS.Timeout | null = null;
 
   constructor(options: FeslServerOptions = {}) {
@@ -77,14 +78,11 @@ export class FeslEngineServer {
   }
 
   private setupEventPipes(): void {
-    // Pipe packets from TCP server to FESL Router or Theater Router
+    // Pipe packets strictly by port so Theater handlers cannot be invoked on FESL ports
     this.tcpServer.on('packet', (connection: FeslConnection, packet: FeslPacket) => {
-      const isTheaterPort =
-        connection.serverPort === config.theaterClientPort ||
-        connection.serverPort === config.theaterServerPort;
-      const isTheaterSubsystem = this.theaterRouter.hasSubsystem(packet.subsystem);
+      const isTheaterPort = this.theaterPorts.has(connection.serverPort);
 
-      if (isTheaterPort || isTheaterSubsystem) {
+      if (isTheaterPort) {
         this.theaterRouter.handlePacket(connection, packet).catch((err) => {
           console.error(
             `[FeslEngineServer] Uncaught error in Theater packet handler: ${(err as Error).message}`
@@ -116,6 +114,14 @@ export class FeslEngineServer {
 
     // Start WebSocket inspector
     this.inspectorHub.start(config.inspectorPort);
+
+    if (ports) {
+      for (const p of ports) {
+        if (!p.isTls && p.name.toLowerCase().includes('theater')) {
+          this.theaterPorts.add(p.port);
+        }
+      }
+    }
 
     // Start TCP/TLS listeners
     await this.tcpServer.start(ports);
@@ -200,6 +206,7 @@ export class FeslEngineServer {
         queryPort,
         gameSlug: 'mohpa',
         timeoutMs: 1500,
+        allowPrivate: true,
       });
       if (query.online) {
         break;

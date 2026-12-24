@@ -62,7 +62,6 @@ export class ServerQueryPoller {
       let updatedCount = 0;
 
       for (const server of servers) {
-        // Skip private or local IPs if desired, or query all
         try {
           const res = await queryGameServer({
             host: server.ipAddress,
@@ -70,6 +69,7 @@ export class ServerQueryPoller {
             queryPort: server.queryPort || undefined,
             gameSlug: server.gameSlug,
             timeoutMs: 2000,
+            allowPrivate: process.env.NODE_ENV !== 'production',
           });
 
           if (res.online) {

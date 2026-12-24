@@ -137,7 +137,7 @@ export class ApiClient {
    * Retrieves full account demographics for GetAccount.
    */
   public async getAccountDetails(userId: string | number): Promise<UserAccountInfo | null> {
-    const userIdStr = String(userId);
+    const userIdStr = encodeURIComponent(String(userId));
     try {
       const res = await fetch(`${this.baseUrl}/internal/users/${userIdStr}`, {
         headers: { 'X-Internal-API-Key': this.apiKey },
@@ -160,7 +160,7 @@ export class ApiClient {
     userId: string | number,
     updates: Partial<UserAccountInfo>
   ): Promise<boolean> {
-    const userIdStr = String(userId);
+    const userIdStr = encodeURIComponent(String(userId));
     try {
       const res = await fetch(`${this.baseUrl}/internal/users/${userIdStr}`, {
         method: 'PUT',
@@ -330,7 +330,7 @@ export class ApiClient {
       if (res.ok) return true;
     } catch {}
 
-    return true;
+    return false;
   }
 
   /**

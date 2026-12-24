@@ -6,6 +6,20 @@ import { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify';
 import bcrypt from 'bcryptjs';
 import { TurnstileError, verifyTurnstileToken } from '../services/turnstile.js';
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_PASSWORD_BYTES = 72;
+const DUMMY_BCRYPT_HASH = bcrypt.hashSync('dummy-timing-equalizer-password', 10);
+
+function isValidIsoDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !ISO_DATE_RE.test(value)) return false;
+  const parsed = Date.parse(`${value}T00:00:00Z`);
+  return !Number.isNaN(parsed);
+}
+
+function isValidEmail(value: unknown): value is string {
+  return typeof value === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim()) && value.trim().length <= 254;
+}
+
 async function requireTurnstile(
   fastify: { turnstileSecret: string; turnstileRequired: boolean },
   request: FastifyRequest,
@@ -38,14 +52,20 @@ export const authRoutes: FastifyPluginAsync = async (fastify) => {
       return;
     }
 
-    if (!username || typeof username !== 'string' || username.trim().length < 3) {
-      return reply.code(400).send({ error: 'Username must be at least 3 characters long' });
+    if (!username || typeof username !== 'string' || username.trim().length < 3 || username.trim().length > 64) {
+      return reply.code(400).send({ error: 'Username must be between 3 and 64 characters long' });
     }
-    if (!email || typeof email !== 'string' || !email.includes('@')) {
+    if (!isValidEmail(email)) {
       return reply.code(400).send({ error: 'A valid email address is required' });
     }
     if (!password || typeof password !== 'string' || password.length < 6) {
       return reply.code(400).send({ error: 'Password must be at least 6 characters long' });
+    }
+    if (Buffer.byteLength(password, 'utf8') > MAX_PASSWORD_BYTES) {
+      return reply.code(400).send({ error: 'Password must be 72 bytes or fewer' });
+    }
+    if (dob !== undefined && dob !== '' && !isValidIsoDate(dob)) {
+      return reply.code(400).send({ error: 'Date of birth must be in YYYY-MM-DD format' });
     }
 
     const cleanUsername = username.trim();
@@ -98,28 +118,30 @@ export const authRoutes: FastifyPluginAsync = async (fastify) => {
   // Login
   fastify.post('/login', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (request, reply) => {
     const { identifier, username, email, password, turnstileToken } = request.body as any || {};
-    const loginId = (identifier || username || email || '').trim();
+    const rawLoginId = identifier ?? username ?? email;
+    const loginId = typeof rawLoginId === 'string' ? rawLoginId.trim() : '';
 
     if (!(await requireTurnstile(fastify, request, reply, turnstileToken))) {
       return;
     }
 
-    if (!loginId || !password) {
+    if (!loginId || typeof password !== 'string' || !password) {
       return reply.code(400).send({ error: 'Username/Email and Password are required' });
+    }
+    if (Buffer.byteLength(password, 'utf8') > MAX_PASSWORD_BYTES) {
+      return reply.code(401).send({ error: 'Invalid username or password' });
     }
 
     const user = await fastify.userRepo.findByUsernameOrEmail(loginId);
-    if (!user) {
+    // Always run bcrypt.compare to equalize timing and prevent pre-auth ban enumeration
+    const hashToCompare = user ? user.passwordHash : DUMMY_BCRYPT_HASH;
+    const isMatch = await bcrypt.compare(password, hashToCompare);
+    if (!user || !isMatch) {
       return reply.code(401).send({ error: 'Invalid username or password' });
     }
 
     if (user.isBanned) {
       return reply.code(403).send({ error: 'This account has been suspended' });
-    }
-
-    const isMatch = await bcrypt.compare(password, user.passwordHash);
-    if (!isMatch) {
-      return reply.code(401).send({ error: 'Invalid username or password' });
     }
 
     const token = fastify.jwt.sign({
@@ -198,26 +220,37 @@ export const authRoutes: FastifyPluginAsync = async (fastify) => {
 
     const updates: any = {};
 
-    if (email && email.trim() !== user.email) {
-      const cleanEmail = email.trim().toLowerCase();
-      const existing = await fastify.userRepo.findByEmail(cleanEmail);
-      if (existing && existing.id !== userId) {
-        return reply.code(409).send({ error: 'Email is already in use' });
+    if (email !== undefined) {
+      if (!isValidEmail(email)) {
+        return reply.code(400).send({ error: 'A valid email address is required' });
       }
-      updates.email = cleanEmail;
+      if (email.trim().toLowerCase() !== user.email) {
+        const cleanEmail = email.trim().toLowerCase();
+        const existing = await fastify.userRepo.findByEmail(cleanEmail);
+        if (existing && existing.id !== userId) {
+          return reply.code(409).send({ error: 'Email is already in use' });
+        }
+        updates.email = cleanEmail;
+      }
     }
 
-    if (countryCode) {
+    if (countryCode !== undefined && countryCode !== '') {
       updates.countryCode = String(countryCode).toUpperCase().slice(0, 4);
     }
 
-    if (dob) {
+    if (dob !== undefined && dob !== '') {
+      if (!isValidIsoDate(dob)) {
+        return reply.code(400).send({ error: 'Date of birth must be in YYYY-MM-DD format' });
+      }
       updates.dob = dob;
     }
 
-    if (newPassword) {
-      if (!currentPassword) {
+    if (newPassword !== undefined && newPassword !== '') {
+      if (typeof newPassword !== 'string' || typeof currentPassword !== 'string' || !currentPassword) {
         return reply.code(400).send({ error: 'Current password is required to set a new password' });
+      }
+      if (Buffer.byteLength(currentPassword, 'utf8') > MAX_PASSWORD_BYTES) {
+        return reply.code(401).send({ error: 'Current password does not match' });
       }
       const isMatch = await bcrypt.compare(currentPassword, user.passwordHash);
       if (!isMatch) {
@@ -225,6 +258,9 @@ export const authRoutes: FastifyPluginAsync = async (fastify) => {
       }
       if (newPassword.length < 6) {
         return reply.code(400).send({ error: 'New password must be at least 6 characters long' });
+      }
+      if (Buffer.byteLength(newPassword, 'utf8') > MAX_PASSWORD_BYTES) {
+        return reply.code(400).send({ error: 'New password must be 72 bytes or fewer' });
       }
       updates.passwordHash = await bcrypt.hash(newPassword, 10);
     }

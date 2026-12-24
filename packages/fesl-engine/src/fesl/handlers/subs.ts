@@ -5,8 +5,14 @@ import { FeslHandlerContext, getPacketNumber, getPacketTxn } from '../types.js';
  * Handles subs (subscriptions & entitlements) subsystem commands: GetEntitlementByBundle.
  */
 export async function handleSubs(ctx: FeslHandlerContext): Promise<Record<string, any> | FeslPacket | void> {
-  const { packet } = ctx;
+  const { connection, packet } = ctx;
   const txn = getPacketTxn(packet);
+  if (!connection.session) {
+    return {
+      TXN: txn || 'Unknown',
+      errorContainer: [{ fieldName: 'session', fieldError: 'Not authenticated', fieldErrorCode: 2001 }],
+    };
+  }
 
   switch (txn) {
     case FESL_TXN.GET_ENTITLEMENT_BY_BUNDLE: {

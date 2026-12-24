@@ -12,6 +12,8 @@ export interface GameServerRegistryOptions {
 }
 
 const DEFAULT_STALE_MS = 3 * 60 * 1000;
+const MAX_REGISTERED_SERVERS = 500;
+const MAX_SERVERS_PER_IP = 10;
 
 export function normalizeIp(ip: string): string {
   if (!ip) return ip;
@@ -60,17 +62,39 @@ export class GameServerRegistry {
     port: number;
     gamename?: string;
     gamePort?: number;
-  }): ListedGameServer {
+  }): ListedGameServer | null {
     const ip = rewriteAdvertisedIp(server.ip, this.publicIp);
     const port = Number(server.port);
-    const gamename = (server.gamename || 'mohpa').toLowerCase();
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    const gamename = (server.gamename || 'mohpa').toLowerCase().slice(0, 32);
     const key = `${gamename}|${ip}|${port}`;
+    const now = Date.now();
+
+    if (!this.servers.has(key)) {
+      // Sweep expired entries first
+      for (const [k, s] of this.servers) {
+        if (now - s.lastHeartbeat > this.staleMs) {
+          this.servers.delete(k);
+        }
+      }
+      if (this.servers.size >= MAX_REGISTERED_SERVERS) {
+        return null;
+      }
+      let perIpCount = 0;
+      for (const s of this.servers.values()) {
+        if (s.ip === ip) perIpCount++;
+      }
+      if (perIpCount >= MAX_SERVERS_PER_IP) {
+        return null;
+      }
+    }
+
     const listed: ListedGameServer = {
       ip,
       port,
       gamename,
       gamePort: server.gamePort,
-      lastHeartbeat: Date.now(),
+      lastHeartbeat: now,
     };
     this.servers.set(key, listed);
     return listed;
