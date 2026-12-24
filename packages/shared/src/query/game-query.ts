@@ -284,6 +284,33 @@ export function parseQuake3Response(dataStr: string): Omit<ServerQueryResult, 'o
   };
 }
 
+export function isLocalDockerBridgeReply(ip: string): boolean {
+  const normalized = ip.trim();
+  if (!net.isIPv4(normalized)) return false;
+  const parts = normalized.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((p) => Number.isNaN(p) || p < 0 || p > 255)) return false;
+  const [a, b] = parts;
+  return a === 127 || (a === 172 && b >= 16 && b <= 31);
+}
+
+/**
+ * Validates that a UDP query reply comes from the queried host.
+ * When the API container queries a co-located server via the host's PUBLIC_IP,
+ * Linux routes the reply from the Docker bridge gateway (172.16.0.0/12 or loopback).
+ */
+export function isExpectedQueryReplySource(
+  targetHost: string,
+  rinfoAddress: string,
+  localPublicIps: string[] = [process.env.PUBLIC_IP || '', process.env.DEDICATED_SERVER_IP || '']
+): boolean {
+  if (rinfoAddress === targetHost) return true;
+  const normalizedLocalIps = localPublicIps.map((ip) => ip.trim()).filter(Boolean);
+  if (normalizedLocalIps.includes(targetHost) && isLocalDockerBridgeReply(rinfoAddress)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Queries a single UDP port for game server status.
  */
@@ -328,7 +355,7 @@ function probePort(
       });
 
       socket.on('message', (msg: Buffer, rinfo: dgram.RemoteInfo) => {
-        if (rinfo.address !== host || rinfo.port !== port) {
+        if (!isExpectedQueryReplySource(host, rinfo.address) || rinfo.port !== port) {
           return;
         }
         const ping = Date.now() - startTime;

@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { FastifyInstance } from 'fastify';
 import { MemoryDbClient } from '@mohpa/db';
-import { isDisallowedQueryIp } from '@mohpa/shared';
+import { isDisallowedQueryIp, isExpectedQueryReplySource } from '@mohpa/shared';
 import { buildServer } from '../src/server.js';
 
 describe('API Service Security Regression Suite', () => {
@@ -230,5 +230,13 @@ describe('API Service Security Regression Suite', () => {
     expect(isDisallowedQueryIp('::ffff:7f00:1')).toBe(true);
     expect(isDisallowedQueryIp('169.254.169.254')).toBe(true);
     expect(isDisallowedQueryIp('178.105.150.25')).toBe(false);
+  });
+
+  it('allows Docker bridge gateway UDP replies only for co-located PUBLIC_IP targets', () => {
+    expect(isExpectedQueryReplySource('185.203.133.2', '185.203.133.2', ['178.105.150.25'])).toBe(true);
+    expect(isExpectedQueryReplySource('185.203.133.2', '172.18.0.1', ['178.105.150.25'])).toBe(false);
+    expect(isExpectedQueryReplySource('185.203.133.2', '1.2.3.4', ['178.105.150.25'])).toBe(false);
+    expect(isExpectedQueryReplySource('178.105.150.25', '172.18.0.1', ['178.105.150.25'])).toBe(true);
+    expect(isExpectedQueryReplySource('178.105.150.25', '1.2.3.4', ['178.105.150.25'])).toBe(false);
   });
 });
