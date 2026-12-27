@@ -232,7 +232,10 @@ export class GsStatsServer {
   private server: net.Server | null = null;
   private connections = new Set<net.Socket>();
 
-  constructor(private readonly api: GstatsApi | null = null) {}
+  constructor(
+    private readonly api: GstatsApi | null = null,
+    private readonly hasPlayerAt?: (address?: string) => boolean
+  ) {}
 
   public start(host: string, port: number): Promise<void> {
     return new Promise((resolve, reject) => {
@@ -263,7 +266,7 @@ export class GsStatsServer {
   private handleConnection(socket: net.Socket): void {
     this.connections.add(socket);
     socket.setNoDelay(true);
-    socket.setKeepAlive(true, 1000);
+    socket.setKeepAlive(true, 30_000);
     socket.setTimeout(GSTATS_IDLE_TIMEOUT_MS);
     const remote = `${socket.remoteAddress}:${socket.remotePort}`;
     const isTrustedPeer = isTrustedStatsPeer(socket.remoteAddress);
@@ -301,6 +304,11 @@ export class GsStatsServer {
     });
 
     socket.on('timeout', () => {
+      // Stats may open before GP login and stay silent until the round ends.
+      if (session.sentSesskey && (session.isTrustedPeer || this.hasPlayerAt?.(socket.remoteAddress))) {
+        socket.setTimeout(GSTATS_IDLE_TIMEOUT_MS);
+        return;
+      }
       socket.destroy();
     });
     socket.on('close', () => {

@@ -3,10 +3,12 @@ import * as crypto from 'node:crypto';
 import { gpClientResponse, gpServerProof } from './gp-proof.js';
 import { getGsPreauth, toGsNumericId } from './ticket-store.js';
 import { redactSensitive } from '../utils/redact.js';
+import { config } from '../config/config.js';
+import { normalizeIp } from './server-registry.js';
 
 const FINAL = '\\final\\';
 const MAX_GPCM_BUFFER_BYTES = 32 * 1024;
-const GPCM_IDLE_TIMEOUT_MS = 120_000;
+const GPCM_LOGIN_TIMEOUT_MS = 120_000;
 
 function timingSafeHexEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a.toLowerCase(), 'utf8');
@@ -51,7 +53,26 @@ function randomChallenge(length = 32): string {
  */
 export class GpcmServer {
   private server: net.Server | null = null;
-  private connections = new Set<net.Socket>();
+  // Only a verified login associates a socket with its FESL session.
+  private connections = new Map<net.Socket, string | null>();
+
+  public hasSession(lkey: string): boolean {
+    for (const [socket, key] of this.connections) {
+      if (key === lkey && socket.writable) return true;
+    }
+    return false;
+  }
+
+  // Legacy chat and stats sockets carry no LKEY. A shared IP is only a
+  // reason to defer idle cleanup, never proof of identity or write access.
+  public hasPlayerAt(address?: string): boolean {
+    if (!address) return false;
+    const ip = normalizeIp(address);
+    for (const [socket, key] of this.connections) {
+      if (key && socket.writable && normalizeIp(socket.remoteAddress || '') === ip) return true;
+    }
+    return false;
+  }
 
   public start(host: string, port: number): Promise<void> {
     return new Promise((resolve, reject) => {
@@ -65,7 +86,7 @@ export class GpcmServer {
   }
 
   public async stop(): Promise<void> {
-    for (const socket of this.connections) {
+    for (const socket of this.connections.keys()) {
       socket.destroy();
     }
     this.connections.clear();
@@ -80,10 +101,10 @@ export class GpcmServer {
   }
 
   private handleConnection(socket: net.Socket): void {
-    this.connections.add(socket);
+    this.connections.set(socket, null);
     socket.setNoDelay(true);
-    socket.setKeepAlive(true, 1000);
-    socket.setTimeout(GPCM_IDLE_TIMEOUT_MS);
+    socket.setKeepAlive(true, 30_000);
+    socket.setTimeout(GPCM_LOGIN_TIMEOUT_MS);
     const remote = `${socket.remoteAddress}:${socket.remotePort}`;
     const serverChallenge = randomChallenge(32);
     let buffer = '';
@@ -200,6 +221,10 @@ export class GpcmServer {
       return;
     }
 
+    // MOHPA sends one playing status and can then stay silent for the
+    // entire match. TCP keepalive detects dead peers during that time.
+    this.connections.set(socket, lkey);
+    socket.setTimeout(config.sessionTtlSecs * 1000);
     const proof = gpServerProof(partnerChallenge, user, clientChallenge, serverChallenge);
     const sesskey = crypto.randomInt(100000000, 999999999);
 

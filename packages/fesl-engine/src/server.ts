@@ -60,19 +60,27 @@ export class FeslEngineServer {
     this.theaterRouter =
       options.theaterRouter ||
       new TheaterRouter(this.sessionStore, this.apiClient, this.lobbyManager);
-    this.tcpServer = new TcpServer(this.tlsManager);
     this.inspectorHub = InspectorHub.getInstance();
     this.gpcmServer = new GpcmServer();
+    // MOHPA stops sending FESL packets after GameSpyPreAuth. Only defer
+    // cleanup for the exact client session still connected to presence.
+    this.tcpServer = new TcpServer(this.tlsManager, (connection) => {
+      const { session } = connection;
+      return !this.theaterPorts.has(connection.serverPort) &&
+        session?.gameSlug === 'mohpa' && session.clientType === 'client' &&
+        session.expiresAt > Date.now() && this.gpcmServer.hasSession(session.lkey);
+    });
+    const hasPlayerAt = (address?: string) => this.gpcmServer.hasPlayerAt(address);
     this.gpspServer = new GsPspServer();
     this.serverRegistry = new GameServerRegistry({ publicIp: config.publicIp });
     this.availableServer = new GsAvailableServer(this.serverRegistry);
-    this.gstatsServer = new GsStatsServer(this.apiClient);
+    this.gstatsServer = new GsStatsServer(this.apiClient, hasPlayerAt);
     this.masterServer = new GsMasterServer(this.serverRegistry);
     this.masterServerAlt = new GsMasterServer(this.serverRegistry);
     this.serverBrowser = new GsServerBrowser(this.serverRegistry);
     this.masterServerSb = new GsMasterServer(this.serverRegistry);
-    this.peerchatServer = new PeerchatServer();
-    this.peerchatServerAlt = new PeerchatServer();
+    this.peerchatServer = new PeerchatServer(hasPlayerAt);
+    this.peerchatServerAlt = new PeerchatServer(hasPlayerAt);
 
     this.setupEventPipes();
   }

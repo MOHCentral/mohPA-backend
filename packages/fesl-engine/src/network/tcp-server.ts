@@ -27,14 +27,15 @@ export interface TcpServerEvents {
 export class TcpServer extends EventEmitter {
   private servers: Map<number, net.Server | tls.Server> = new Map();
   private connections: Map<string, FeslConnection> = new Map();
-  private tlsManager: TlsManager;
   private connectionSeq = 0;
   private activityCheckInterval: NodeJS.Timeout | null = null;
   private isRunning = false;
 
-  constructor(tlsManager: TlsManager = TlsManager.getInstance()) {
+  constructor(
+    private readonly tlsManager: TlsManager = TlsManager.getInstance(),
+    private readonly isSessionActive?: (connection: FeslConnection) => boolean
+  ) {
     super();
-    this.tlsManager = tlsManager;
   }
 
   /**
@@ -381,7 +382,7 @@ export class TcpServer extends EventEmitter {
       const now = Date.now();
       for (const [id, conn] of this.connections.entries()) {
         const inactiveMs = now - conn.lastActivityAt;
-        if (inactiveMs > timeoutMs) {
+        if (inactiveMs > timeoutMs && !this.isSessionActive?.(conn)) {
           console.log(`[TcpServer] Disconnecting connection ${id} due to inactivity (${Math.round(inactiveMs / 1000)}s > ${config.activityTimeoutSecs}s)`);
           conn.close('Activity timeout');
           this.handleConnectionClose(conn, 'Activity timeout');

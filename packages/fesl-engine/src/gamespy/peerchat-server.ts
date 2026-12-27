@@ -100,6 +100,8 @@ export class PeerchatServer {
   private server: net.Server | null = null;
   private connections = new Set<net.Socket>();
 
+  constructor(private readonly hasPlayerAt?: (address?: string) => boolean) {}
+
   public start(host: string, port: number): Promise<void> {
     return new Promise((resolve, reject) => {
       this.server = net.createServer((socket) => this.handleConnection(socket));
@@ -129,6 +131,7 @@ export class PeerchatServer {
   private handleConnection(socket: net.Socket): void {
     this.connections.add(socket);
     socket.setNoDelay(true);
+    socket.setKeepAlive(true, 30_000);
     socket.setTimeout(PEERCHAT_IDLE_TIMEOUT_MS);
     const remote = `${socket.remoteAddress}:${socket.remotePort}`;
     console.log(`[Peerchat] Connection from ${remote}`);
@@ -248,6 +251,11 @@ export class PeerchatServer {
     });
 
     socket.on('timeout', () => {
+      // The game registers with USER/NICK, then leaves chat silent in battle.
+      if (welcomed && this.hasPlayerAt?.(socket.remoteAddress)) {
+        socket.setTimeout(PEERCHAT_IDLE_TIMEOUT_MS);
+        return;
+      }
       socket.destroy();
     });
     socket.on('close', () => {
